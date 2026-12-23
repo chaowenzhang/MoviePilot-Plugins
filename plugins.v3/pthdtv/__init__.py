@@ -181,7 +181,14 @@ class Pthdtv(_PluginBase):
                 "auth": "bear",
                 "summary": "测试高清剧集网登录",
                 "description": "使用当前插件配置的用户名和密码登录高清剧集网，返回登录结果。",
-            }
+            },
+            {
+                "path": "/diag",
+                "endpoint": self.diag,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "诊断下载接管",
+            },
         ]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -477,6 +484,27 @@ class Pthdtv(_PluginBase):
     async def async_search_torrents(self, **kwargs: Any) -> List[TorrentInfo]:
         """异步搜索入口：把同步站点请求放到线程池执行。"""
         return await asyncio.to_thread(self.search_torrents, **kwargs)
+
+    def diag(self) -> schemas.Response:
+        """临时诊断下载接管所需对象是否可用。"""
+        info: Dict[str, Any] = {
+            "module_keys": sorted(self.get_module().keys()),
+            "owned_cookies": len(self._owned_cookies),
+            "owned_hashes": len(self._owned_hashes),
+        }
+        try:
+            helper = DownloaderHelper()
+            configs = helper.get_configs()
+            info["configs"] = list(configs.keys())
+            service, module = self._resolve_downloader_module("qb")
+            info["service_type"] = getattr(service, "type", None) if service else None
+            info["service_name"] = getattr(service, "name", None) if service else None
+            info["module_class"] = type(module).__name__ if module else None
+            info["module_has_download"] = bool(module and callable(getattr(module, "download", None)))
+            info["services"] = list(helper.get_services().keys())
+        except Exception as exc:
+            info["error"] = f"{type(exc).__name__}: {exc}"
+        return schemas.Response(success=True, message="ok", data=info)
 
     def download(
         self,
