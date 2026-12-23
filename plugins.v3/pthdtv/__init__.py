@@ -134,6 +134,14 @@ class Pthdtv(_PluginBase):
         self._last_error = ""
         self._last_search_at = ""
         self._last_search_count = 0
+        if self._enabled:
+            logger.info(
+                f"高清剧集网插件已启用：站点 {self._base_url}，"
+                f"账号{'已配置' if self._username and self._password else '未配置'}，"
+                f"站点排序值 {self._site_order}，资源优先级 {self._resource_priority}"
+            )
+        else:
+            logger.info("高清剧集网插件未启用")
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -389,6 +397,7 @@ class Pthdtv(_PluginBase):
         self._reset_client()
         with self._cache_lock:
             self._search_cache.clear()
+        logger.info("高清剧集网插件已停止并释放会话")
 
     # ------------------------------------------------------------------
     # 宿主搜索来源模块
@@ -430,6 +439,7 @@ class Pthdtv(_PluginBase):
                 cached = self._search_cache.get(cache_key)
                 if cached and time.monotonic() - cached[0] < self._cache_ttl:
                     return list(cached[1])
+            logger.info(f"高清剧集网开始搜索：关键词={kw}，类型={_media_type_value(mtype) or '未知'}，页码={page_num}")
             try:
                 results = self._do_search(kw, mtype, page_num)
             except BtSiteError as exc:
@@ -458,10 +468,14 @@ class Pthdtv(_PluginBase):
                 client = self._get_client()
                 client.login()
                 self._logged_in = True
+            logger.info("高清剧集网登录测试成功")
             return schemas.Response(success=True, message="高清剧集网登录成功")
         except BtSiteError as exc:
-            return schemas.Response(success=False, message=f"登录失败：{self._safe_error(exc.message)}")
+            message = self._safe_error(exc.message)
+            logger.warning(f"高清剧集网登录测试失败：{message}")
+            return schemas.Response(success=False, message=f"登录失败：{message}")
         except Exception as exc:
+            logger.warning(f"高清剧集网登录测试异常：{type(exc).__name__}")
             return schemas.Response(success=False, message=f"登录失败：{type(exc).__name__}")
 
     # ------------------------------------------------------------------
@@ -594,4 +608,5 @@ class Pthdtv(_PluginBase):
         self._last_error = ""
         self._last_search_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._last_search_count = len(torrents)
+        logger.info(f"高清剧集网搜索完成：关键词={keyword}，返回 {len(torrents)} 条资源")
         return torrents
