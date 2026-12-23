@@ -15,5 +15,18 @@
       "v1.0.1": "下载高清剧集网种子时过滤广告图片等非视频附件。",
       "v1.0.0": "首次发布：支持高清剧集网登录搜索、帖子种子解析与优先排序。"
     }
+  },
+  "PthdtvCloud": {
+    "name": "高清剧集网（云盘版）",
+    "description": "高清剧集网搜索来源，优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。",
+    "labels": "站点",
+    "version": "1.0.0",
+    "icon": "Pthdtv.png",
+    "author": "chaowenzhang",
+    "level": 1,
+    "system_version": ">=3.3.0",
+    "history": {
+      "v1.0.0": "首次发布：高清剧集网搜索 + OpenList 云收藏（GuangYaPan）+ 待整理目录移动 + 删除策略清理 + 可选回退本地下载器。"
+    }
   }
 }

@@ -1,0 +1,130 @@
+# 高清剧集网（云盘版）PthdtvCloud
+
+MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、标题识别、延迟取种与统计能力，针对 STRM/云盘玩家，优先把本插件搜索到的高清剧集网资源提交到 OpenList 离线下载（默认 `GuangYaPan`），成功后移动到待整理目录，由 MoviePilot 目录监控自动整理；失败或超时可选择回退本地下载器。
+
+> 本插件只处理高清剧集网（本插件自己）的资源。PT 站点种子/资源完全不由本插件接管，download 钩子会返回 `None`，交回 MoviePilot 原生下载流程。
+
+## 依赖与前置条件
+
+- MoviePilot V3，`system_version >= 3.3.0`。
+- OpenList **v4.2.10+**，并已配置好光鸭驱动与名为 `GuangYaPan` 的离线下载工具（`offline_tool` 默认 `GuangYaPan`）。
+- MoviePilot「设置 → 存储」中已配置一个 **`type=alist`** 的 OpenList 存储实例；插件只接受 `type=alist`（不接受 `alistgo` 等其他类型）。
+- 插件运行时通过 MoviePilot 公开 SDK `app.sdk.services.StorageHelper` 实时读取该存储实例的最新 `config`（`url`、`token` 或 `username`/`password`），不会把凭据重复保存到插件配置，也不缓存过期凭据。日志和异常中的 token、账号密码、带敏感参数的 URL 会脱敏。
+- OpenList 需要能访问 MoviePilot 的公开签名取种地址（配置 `callback_base_url` 或 MoviePilot 的 `APP_DOMAIN` 且网络可达）；OpenList 取不到签名地址时会自动降级为从种子 `info_hash` 与 `trackers` 组装的 magnet。
+
+## MoviePilot 两套目录设置
+
+在 OpenList 中准备两个不同的路径（都是 OpenList 路径，必须以 `/` 开头，不能是根目录 `/`，不能相同或互相嵌套）：
+
+| 配置项 | 用途 | MoviePilot 目录监控 |
+| --- | --- | --- |
+| `cloud_temp_dir` 云添加临时目录 | 每次云收藏在其下创建唯一任务子目录 `pthdtv-<timestamp>-<随机>`，不影响其他任务 | **不要监控** |
+| `cloud_pending_dir` 待整理目录 | 云收藏成功并校验落地文件后，移动临时任务子目录顶层文件/目录到这里 | **配置目录监控**，自动整理生成整理历史并刷新订阅 |
+
+建议：
+
+1. 两个目录都在同一个 OpenList 可写挂载下；
+2. 待整理目录单独建一个 MoviePilot 目录监控，不要和临时目录共用；
+3. 若待整理目录已存在同名文件/目录，插件不会启用覆盖，会按失败路径记录中文错误并停止移动，需人工处理同名项后重试。
+
+## 配置项
+
+| 字段 | 说明 | 默认值 |
+| --- | --- | --- |
+| `enabled` | 启用插件并参与搜索/下载 | 关闭 |
+| `base_url` | 高清剧集网站点地址 | 内置站点地址 |
+| `callback_base_url` | 可选，OpenList 拉取插件签名取种地址的基础地址；留空优先使用 `APP_DOMAIN`，再退化到本机回环端口 | 空 |
+| `username` / `password` | 高清剧集网站点账号密码（与云盘 OpenList 凭据无关） | 空 |
+| `min_interval` | 站点请求最小间隔（秒） | `0.3` |
+| `cache_ttl` | 搜索缓存（秒） | `300` |
+| `site_order` | 站点排序值 `0-999`，越小越靠前 | `0` |
+| `resource_priority` | 资源优先级 `0-999`，越大越优 | `100` |
+| `max_posts` | 单次最多处理帖子数 | `200` |
+| `max_pages` | 最多搜索页数（最多 5 页） | `5` |
+| `max_attachments` | 每帖最多附件数 | `2` |
+| `openlist_storage` | 从 MoviePilot 已配置存储中选择的 `type=alist` 实例 ID | 空 |
+| `cloud_temp_dir` | OpenList 云添加临时目录（不监控） | 空 |
+| `cloud_pending_dir` | OpenList 待整理目录（监控整理到库） | 空 |
+| `offline_tool` | OpenList 离线下载工具 | `GuangYaPan` |
+| `delete_policy` | 删除策略四选一，见下文 | `delete_on_upload_succeed` |
+| `cloud_timeout_seconds` | 云收藏轮询超时（秒），超时后取消任务并按失败清理 | `30` |
+| `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
+| `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器 | 空 |
+
+## 删除策略语义
+
+插件既把 `delete_policy` 透传给 OpenList `POST /api/fs/add_offline_download`，也由插件自身按任务结果清理**本次唯一任务临时子目录**（绝不删除其他文件）：
+
+| `delete_policy` | 成功（校验文件并移动到待整理目录后） | 失败/超时（取消任务后） |
+| --- | --- | --- |
+| `delete_on_upload_succeed`（上传成功后删除） | 删除本次临时子目录 | 保留并记录路径供人工处理 |
+| `delete_on_upload_failed`（上传失败时删除） | 保留并记录路径 | 删除本次临时子目录 |
+| `delete_never`（从不删除） | 保留并记录路径 | 保留并记录路径 |
+| `delete_always`（总是删除） | 删除本次临时子目录 | 删除本次临时子目录 |
+
+- 失败/超时后无论删除与否，只要配置了 `fallback_downloader`，都会回退调用该下载器；清理报错只记录日志，不阻断回退。
+- 未配置 `fallback_downloader` 时，失败/超时后不会自动落到 MoviePilot 默认下载器。
+- 成功时返回不带种子 hash 的非空四元组，阻止 MoviePilot 继续调用默认下载器，也不会写出虚假的下载器任务下载历史。
+
+## GuangYaPan 同盘直落注意
+
+OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建任务：
+
+- 如果所选 alist 存储实例挂载的 OpenList 存储本身就是光鸭（GuangYaPan），OpenList 会直接落到传入的任务子目录（同盘直落），无需额外配置 OpenList 的 `GuangYaPan` 临时目录；插件仍按删除策略清理自己创建的 `pthdtv-...` 临时子目录。
+- 如果目标不是光鸭原生存储，OpenList 要求先在「OpenList 设置 → 离线下载 → GuangYaPan」配置一个临时目录，否则工具不可用。
+- 光鸭返回 `partially completed` 时，OpenList 自身可能将其视作完成并触发转存；本插件轮询会识别 `partially completed` 状态文本，按**失败**处理，不会把它当成功移动到待整理目录。
+- add_offline_download 是异步接口，HTTP 200 不代表添加成功；OpenList 任务状态约有 10 秒缓存。插件以任务最终状态与落地文件递归校验为准。
+
+## 与原版 Pthdtv 的关系
+
+- 原版 `Pthdtv` 保持不变；`PthdtvCloud` 是独立插件目录与独立配置前缀 `pthdtvcloud_`。
+- 两者搜索来源与功能高度重叠，**建议二选一启用**，避免同站资源被重复接管、统计混淆或下载钩子归属不清。
+- 非本插件 own 的资源（例如 PT 站点种子）在 download 钩子直接返回 `None`，不尝试云收藏、不强制改下载器。
+
+## 测试连接与配置校验
+
+插件详情 API：`POST /api/v1/plugin/PthdtvCloud/test`（需要登录态 Bearer），依次校验并返回中文错误：
+
+1. 云添加临时目录/待整理目录合法且不重叠；
+2. 已选择 OpenList 存储实例，且该实例存在、`type=alist`、地址与凭据可用；
+3. OpenList 可连接且鉴权成功；
+4. 指定路径下 `offline_tool` 可用。
+
+配置保存后也可通过插件数据页查看最近云收藏记录、超时/失败/回退下载计数与临时目录清理统计。
+
+## 订阅状态与整理验证提示
+
+云收藏成功后文件被移动到 `cloud_pending_dir`，由 MoviePilot 目录监控/整理流程生成整理历史和刷新订阅。插件本身不直接写 MoviePilot 整理历史，因此：
+
+- 首次使用请在真实 MoviePilot 中确认待整理目录已配置监控且整理规则覆盖该目录；
+- 观察整理完成后订阅进度/已下载状态是否刷新；该状态由 MoviePilot 的整理/订阅链决定，需要用户自行验证；
+- 若整理未发生，优先检查目录监控路径映射、存储挂载与文件权限。
+
+## 故障排查
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 测试连接提示未找到存储实例/不是 alist | 确认 MoviePilot 已配置存储实例且类型为 `alist`，重新保存插件配置以刷新选项 |
+| 测试连接提示认证失败 | 检查该存储实例的 `url`（可带 `/dav`，插件会自动规范化为 API 根）、token 或用户名密码是否有效；插件不保存凭据副本 |
+| 测试连接提示工具不可用 | 确认 OpenList v4.2.10+、光鸭存储与 `GuangYaPan` 离线下载工具已配置；非光鸭存储需配置 GuangYaPan 临时目录 |
+| 云收藏失败/超时 | 查看插件日志与数据页最近记录；确认 OpenList 可访问 `callback_base_url`/`APP_DOMAIN`；必要时检查光鸭解析失败日志并确认 magnet 是否可用 |
+| 移动到待整理目录失败并提示同名项 | 待整理目录存在同名文件/目录，插件为防覆盖已终止；处理同名项后重试 |
+| 文件已在待整理目录但 MoviePilot 不整理 | 检查待整理目录是否在 MoviePilot 目录监控范围内、路径映射和权限 |
+| 超时/失败后希望本地下载 | 配置 `fallback_downloader`；插件会沿用原版广告附件过滤、集数推导与 `custom_words` 规则提交该下载器 |
+
+## 本地测试
+
+单元测试全部使用 mock，不连接线上站点或 OpenList。测试命令示例（按当前环境的 Python 依赖执行）：
+
+```bash
+PYTHONPATH=/tmp/opencode/pydeps:/path/to/moviepilot python3 -m pytest tests/v3/pthdtvcloud/test_plugin.py -q
+```
+
+语法检查：
+
+```bash
+python3 -m py_compile plugins.v3/pthdtvcloud/__init__.py \
+  plugins.v3/pthdtvcloud/openlist.py \
+  plugins.v3/pthdtvcloud/bt_site.py \
+  plugins.v3/pthdtvcloud/bt_torrent.py
+```
