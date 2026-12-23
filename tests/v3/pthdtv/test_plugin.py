@@ -66,7 +66,7 @@ class FakeClient:
             "items": [
                 {
                     "tid": 214656,
-                    "title": "庆余年.第二季[杜比视界版本][第01-25集][中文字幕].Joy.of.Life.S02.2024.2160p.WEB-DL",
+                    "title": "庆余年.第二季[杜比视界版本][第01-25集][中文字幕].Joy.of.Life.S02.2024.2160p.WEB-DL 2.00GB",
                     "date": "2026-1-7 21:59",
                 }
             ],
@@ -124,6 +124,8 @@ def _new_plugin() -> Pthdtv:
     plugin._last_search_count = 0
     plugin._owned_cookies = set()
     plugin._owned_hashes = set()
+    plugin._stats_lock = threading.RLock()
+    plugin._stats = Pthdtv._default_stats()
     return plugin
 
 
@@ -138,7 +140,9 @@ def _make_plugin() -> Pthdtv:
         "site_order": 0,
         "resource_priority": 100,
         "max_posts": 10,
+        "max_pages": 1,
         "max_attachments": 2,
+        "callback_base_url": "http://127.0.0.1:3001",
     })
     plugin._client = FakeClient()
     plugin._logged_in = True
@@ -152,9 +156,10 @@ def test_search_torrents_builds_torrent_info_and_uses_cache():
     torrent = results[0]
     assert torrent.site_name == "高清剧集网"
     assert torrent.title.startswith("庆余年.第二季")
-    assert torrent.enclosure == "https://10002.baidubaidu.win/forum.php?mod=attachment&aid=215846"
+    assert "/api/v1/plugin/Pthdtv/torrent?" in torrent.enclosure
+    assert "tid=214656" in torrent.enclosure
     assert torrent.page_url.endswith("forum.php?mod=viewthread&tid=214656")
-    assert torrent.size == 2048.0
+    assert torrent.size == 2 * 1024 ** 3
     assert torrent.site_cookie == "oefx_2132_sid=abc123; oefx_2132_auth=xyz"
     assert torrent.site_ua == "FakeUA"
     assert torrent.site_order == 0
@@ -205,3 +210,20 @@ def test_download_ownership_and_torrent_file_helpers():
     assert plugin._derive_episodes_from_files(files) == {15, 16}
     assert plugin._derive_episodes_from_files(["movie.mkv", "extra.mkv"]) == set()
     assert plugin._derive_episodes_from_files(["Show.S01E13.mkv", "ad.png"]) == {13}
+
+
+def test_search_records_stats_and_download_event_counts():
+    plugin = _make_plugin()
+    results = plugin.search_torrents(site={}, keyword="庆余年", mtype=MediaType.TV, page=0)
+    assert len(results) == 1
+    assert plugin._stats["searches"] == 1
+    assert plugin._stats["results"] == 1
+    assert plugin._stats["keyword_counts"]["庆余年"] == 1
+    plugin._record_download("庆余年", "E01,E02", "abc123")
+    assert plugin._stats["downloads"] == 1
+    assert plugin._stats["downloaded_shows"]["庆余年"] == 1
+    assert plugin._stats["recent_downloads"][0]["hash"] == "abc123"
+    page = plugin.get_page()
+    assert isinstance(page, list) and page
+    assert any(item.get("component") == "VRow" for item in page)
+    assert any(item.get("component") == "VCard" for item in page)

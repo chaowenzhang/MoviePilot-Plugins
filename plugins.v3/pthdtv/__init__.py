@@ -9,18 +9,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import inspect
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from pathlib import Path
 
 from app import schemas
-from app.schemas.types import MediaType
+from app.schemas.types import EventType, MediaType
 from app.sdk.config import settings as runtime_settings
+from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.media import TorrentInfo
 from app.sdk.plugin import _PluginBase
@@ -40,6 +44,24 @@ FALLBACK_VIDEO_EXTS = {
     ".mp4", ".mkv", ".ts", ".iso", ".rmvb", ".avi", ".mov", ".mpeg", ".mpg",
     ".wmv", ".3gp", ".asf", ".m4v", ".flv", ".m2ts", ".strm", ".tp", ".f4v",
 }
+SIZE_TEXT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|G|M|K)(?![A-Za-z])", re.I)
+QUALITY_TEXT_RE = re.compile(
+    r"(?:2160p|1080p|720p|480p|4k|uhd|hdr|dovi|remux|blu-?ray|web-?dl|webrip|h\.?26[45]|hevc|x26[45]|10bit|ddp|aac|atmos|杜比视界)",
+    re.I,
+)
+SIZE_UNITS = {"TB": 1024 ** 4, "GB": 1024 ** 3, "G": 1024 ** 3, "MB": 1024 ** 2, "M": 1024 ** 2, "KB": 1024, "K": 1024}
+
+
+def _parse_size_text(text: Any) -> float:
+    """从论坛标题或附件名中解析内容体积（字节）。"""
+    matches = SIZE_TEXT_RE.findall(str(text or ""))
+    if not matches:
+        return 0.0
+    number, unit = matches[-1]
+    try:
+        return float(number) * SIZE_UNITS.get(unit.upper(), 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _clamp_int(value: Any, minimum: int, maximum: int, default: int) -> int:
@@ -95,8 +117,8 @@ class Pthdtv(_PluginBase):
 
     plugin_name = "高清剧集网"
     plugin_desc = "接入高清剧集网（pthdtv）作为 MoviePilot 搜索来源，支持优先从该站下载，未命中时回退其它站点。"
-    plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.3"
+    plugin_icon = "Pthdtv.png"
+    plugin_version = "1.1.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtv_"
@@ -114,9 +136,10 @@ class Pthdtv(_PluginBase):
         self._cache_ttl = 300
         self._site_order = 0
         self._resource_priority = 100
-        self._max_posts = 10
-        self._max_pages = 1
+        self._max_posts = 200
+        self._max_pages = 5
         self._max_attachments = 2
+        self._callback_base_url = ""
 
         self._client: Optional[BtSiteClient] = None
         self._client_lock = threading.RLock()
@@ -129,6 +152,8 @@ class Pthdtv(_PluginBase):
         self._last_search_count = 0
         self._owned_cookies: set[str] = set()
         self._owned_hashes: set[str] = set()
+        self._stats_lock = threading.RLock()
+        self._stats: Dict[str, Any] = self._default_stats()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -144,9 +169,12 @@ class Pthdtv(_PluginBase):
         self._cache_ttl = _clamp_int(config.get("cache_ttl"), 0, 3600, 300)
         self._site_order = _clamp_int(config.get("site_order"), 0, 999, 0)
         self._resource_priority = _clamp_int(config.get("resource_priority"), 0, 999, 100)
-        self._max_posts = _clamp_int(config.get("max_posts"), 1, 100, 10)
-        self._max_pages = _clamp_int(config.get("max_pages"), 1, 10, 1)
+        self._max_posts = _clamp_int(config.get("max_posts"), 1, 500, 200)
+        self._max_pages = _clamp_int(config.get("max_pages"), 1, 5, 5)
         self._max_attachments = _clamp_int(config.get("max_attachments"), 1, 10, 2)
+        self._callback_base_url = str(config.get("callback_base_url") or "").strip()
+        self._stats_lock = getattr(self, "_stats_lock", threading.RLock())
+        self._stats = self._load_stats()
         self._reset_client()
         with self._cache_lock:
             self._search_cache.clear()
@@ -174,7 +202,7 @@ class Pthdtv(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """提供测试登录连接的插件 API。"""
+        """提供测试登录连接与延迟取种的插件 API。"""
         return [
             {
                 "path": "/test",
@@ -183,6 +211,14 @@ class Pthdtv(_PluginBase):
                 "auth": "bear",
                 "summary": "测试高清剧集网登录",
                 "description": "使用当前插件配置的用户名和密码登录高清剧集网，返回登录结果。",
+            },
+            {
+                "path": "/torrent",
+                "endpoint": self.get_torrent,
+                "methods": ["GET"],
+                "allow_anonymous": True,
+                "summary": "按签名令牌返回高清剧集网帖子种子",
+                "description": "由宿主下载种子时调用；令牌包含帖子 ID 与有效期，由插件内部校验。",
             },
         ]
 
@@ -220,6 +256,21 @@ class Pthdtv(_PluginBase):
                                             "model": "base_url",
                                             "label": "站点地址",
                                             "placeholder": DEFAULT_BASE,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "callback_base_url",
+                                            "label": "回调基础地址（可选）",
+                                            "hint": "留空自动使用本机回环端口或 APP_DOMAIN，用于延迟获取种子附件。",
+                                            "persistent-hint": True,
                                         },
                                     }
                                 ],
@@ -325,7 +376,7 @@ class Pthdtv(_PluginBase):
                                             "model": "max_posts",
                                             "label": "单次最多处理帖子数",
                                             "type": "number",
-                                            "hint": "默认 10，越大越慢；可调到 50-100 覆盖更多历史帖子。",
+                                            "hint": "默认 200，最多 500；按标题识别时无需逐帖访问。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -341,7 +392,7 @@ class Pthdtv(_PluginBase):
                                             "model": "max_pages",
                                             "label": "最多搜索页数",
                                             "type": "number",
-                                            "hint": "默认 1；设为 2 可覆盖更早的帖子（更慢）。",
+                                            "hint": "默认 5，最多 5 页（每页约 50 帖）。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -394,18 +445,25 @@ class Pthdtv(_PluginBase):
             "cache_ttl": 300,
             "site_order": 0,
             "resource_priority": 100,
-            "max_posts": 10,
-            "max_pages": 1,
+            "callback_base_url": "",
+            "max_posts": 200,
+            "max_pages": 5,
             "max_attachments": 2,
         }
 
     def get_page(self) -> List[dict]:
-        """返回插件状态页。"""
+        """返回带统计卡片、趋势图表与最近记录的插件数据页。"""
+        with self._stats_lock:
+            stats = dict(self._stats)
+        daily = stats.get("daily") or {}
+        keyword_counts = stats.get("keyword_counts") or {}
+        downloaded_shows = stats.get("downloaded_shows") or {}
+        recent_searches = stats.get("recent_searches") or []
+        recent_downloads = stats.get("recent_downloads") or []
+
         status_text = (
-            f"插件状态：{'已启用' if self._enabled else '未启用'}；"
-            f"站点地址：{self._base_url}；"
-            f"账号：{'已配置' if self._username and self._password else '未配置'}；"
-            f"最近搜索：{self._last_search_at or '暂无'}（{self._last_search_count} 条结果）。"
+            f"站点地址：{self._base_url}；账号：{'已配置' if self._username and self._password else '未配置'}；"
+            f"最近搜索：{stats.get('last_search_at') or '暂无'}。"
         )
         components: List[dict] = [
             {
@@ -413,22 +471,299 @@ class Pthdtv(_PluginBase):
                 "props": {
                     "type": "info" if self._enabled else "warning",
                     "variant": "tonal",
-                    "text": status_text,
+                    "title": "插件状态",
+                    "text": f"{'已启用' if self._enabled else '未启用'}；{status_text}",
                 },
             }
         ]
-        if self._last_error:
+        if stats.get("last_error"):
             components.append(
                 {
                     "component": "VAlert",
                     "props": {
                         "type": "error",
                         "variant": "tonal",
-                        "text": f"最近一次错误：{self._last_error}",
+                        "class": "mt-2",
+                        "text": f"最近一次错误：{stats.get('last_error')}",
                     },
                 }
             )
+        components.append(
+            {
+                "component": "VRow",
+                "props": {"class": "mt-1"},
+                "content": [
+                    self._stat_card("插件状态", "已启用" if self._enabled else "未启用", "mdi-power-plug",
+                                    "success" if self._enabled else "warning", 6, 2),
+                    self._stat_card("累计搜索", str(int(stats.get("searches") or 0)), "mdi-magnify", "primary", 6, 2),
+                    self._stat_card("返回资源", str(int(stats.get("results") or 0)), "mdi-file-download-outline", "info", 6, 2),
+                    self._stat_card("累计下载", str(int(stats.get("downloads") or 0)), "mdi-download", "primary", 6, 2),
+                    self._stat_card("下载过的剧集", str(len(downloaded_shows)), "mdi-television-classic", "success", 6, 2),
+                    self._stat_card("搜索关键词", str(len(keyword_counts)), "mdi-tag-multiple-outline", "secondary", 6, 2),
+                ],
+            }
+        )
+
+        # 最近 14 天搜索/下载趋势
+        days = [(date.today() - timedelta(days=offset)).isoformat() for offset in range(13, -1, -1)]
+        categories = [day[5:] for day in days]
+        search_series = [int((daily.get(day) or {}).get("searches") or 0) for day in days]
+        download_series = [int((daily.get(day) or {}).get("downloads") or 0) for day in days]
+        trend_options = {
+            "chart": {"type": "line", "toolbar": {"show": False}, "zoom": {"enabled": False}},
+            "dataLabels": {"enabled": False},
+            "stroke": {"curve": "smooth", "width": 2},
+            "xaxis": {"categories": categories},
+            "legend": {"show": True},
+            "noData": {"text": "暂无数据"},
+        }
+        components.append(
+            {
+                "component": "VCard",
+                "props": {"variant": "tonal", "class": "mt-3"},
+                "content": [
+                    {"component": "VCardTitle", "text": "最近 14 天搜索与下载趋势"},
+                    {
+                        "component": "VCardText",
+                        "content": [
+                            {
+                                "component": "VApexChart",
+                                "props": {
+                                    "height": 280,
+                                    "options": trend_options,
+                                    "series": [
+                                        {"name": "搜索次数", "data": search_series},
+                                        {"name": "下载数量", "data": download_series},
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+
+        # 搜索关键词 Top + 下载剧集分布
+        top_keywords = sorted(keyword_counts.items(), key=lambda item: (-int(item[1] or 0), str(item[0])))[:8]
+        keyword_options = {
+            "chart": {"type": "bar", "toolbar": {"show": False}},
+            "plotOptions": {"bar": {"horizontal": True, "borderRadius": 4}},
+            "dataLabels": {"enabled": False},
+            "xaxis": {"categories": [str(key) for key, _ in top_keywords] or ["暂无"]},
+            "legend": {"show": False},
+            "noData": {"text": "暂无搜索数据"},
+        }
+        top_shows = sorted(downloaded_shows.items(), key=lambda item: (-int(item[1] or 0), str(item[0])))[:8]
+        show_options = {
+            "chart": {"type": "donut", "toolbar": {"show": False}},
+            "labels": [str(key) for key, _ in top_shows] or ["暂无"],
+            "legend": {"show": True},
+            "noData": {"text": "暂无下载数据"},
+        }
+        components.append(
+            {
+                "component": "VRow",
+                "props": {"class": "mt-1"},
+                "content": [
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 7},
+                        "content": [
+                            {
+                                "component": "VCard",
+                                "props": {"variant": "tonal", "class": "mt-2"},
+                                "content": [
+                                    {"component": "VCardTitle", "text": "搜索关键词 Top 8"},
+                                    {
+                                        "component": "VCardText",
+                                        "content": [
+                                            {
+                                                "component": "VApexChart",
+                                                "props": {
+                                                    "height": 300,
+                                                    "options": keyword_options,
+                                                    "series": [
+                                                        {
+                                                            "name": "搜索次数",
+                                                            "data": [int(value or 0) for _, value in top_keywords] or [0],
+                                                        }
+                                                    ],
+                                                },
+                                            }
+                                        ],
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 5},
+                        "content": [
+                            {
+                                "component": "VCard",
+                                "props": {"variant": "tonal", "class": "mt-2"},
+                                "content": [
+                                    {"component": "VCardTitle", "text": "下载剧集分布"},
+                                    {
+                                        "component": "VCardText",
+                                        "content": [
+                                            {
+                                                "component": "VApexChart",
+                                                "props": {
+                                                    "height": 300,
+                                                    "options": show_options,
+                                                    "series": [int(value or 0) for _, value in top_shows] or [0],
+                                                },
+                                            }
+                                        ],
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+
+        # 最近搜索与下载记录
+        search_rows = [
+            [
+                str(item.get("time") or ""),
+                str(item.get("keyword") or ""),
+                str(item.get("results") or 0),
+            ]
+            for item in recent_searches[:10]
+            if isinstance(item, dict)
+        ]
+        download_rows = [
+            [
+                str(item.get("time") or ""),
+                str(item.get("title") or ""),
+                str(item.get("episodes") or "-"),
+                str(item.get("hash") or "-"),
+            ]
+            for item in recent_downloads[:10]
+            if isinstance(item, dict)
+        ]
+        components.append(
+            self._table_card(
+                "最近搜索记录",
+                ["时间", "关键词", "返回资源"],
+                search_rows,
+                "还没有搜索记录，去搜索一部剧试试吧。",
+            )
+        )
+        components.append(
+            self._table_card(
+                "最近下载记录",
+                ["时间", "剧名", "集数", "任务"],
+                download_rows,
+                "还没有通过高清剧集网添加的下载。",
+            )
+        )
         return components
+
+    @staticmethod
+    def _stat_card(
+        title: str,
+        value: str,
+        icon: str,
+        color: str = "primary",
+        cols: int = 6,
+        md: int = 2,
+    ) -> Dict[str, Any]:
+        """构造一个统计卡片元素。"""
+        return {
+            "component": "VCol",
+            "props": {"cols": cols, "md": md},
+            "content": [
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "class": "mt-2"},
+                    "content": [
+                        {
+                            "component": "VCardText",
+                            "props": {"class": "d-flex align-center"},
+                            "content": [
+                                {
+                                    "component": "VIcon",
+                                    "props": {"icon": icon, "size": 30, "class": "me-3", "color": color},
+                                },
+                                {
+                                    "component": "div",
+                                    "content": [
+                                        {
+                                            "component": "div",
+                                            "props": {"class": "text-caption text-medium-emphasis"},
+                                            "text": title,
+                                        },
+                                        {
+                                            "component": "div",
+                                            "props": {"class": "text-h6 font-weight-bold"},
+                                            "text": value,
+                                        },
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def _table_card(
+        title: str,
+        headers: List[str],
+        rows: List[List[str]],
+        empty_text: str,
+    ) -> Dict[str, Any]:
+        """构造一个带空状态提示的表格卡片。"""
+        if not rows:
+            return {
+                "component": "VAlert",
+                "props": {"type": "info", "variant": "tonal", "class": "mt-3", "title": title, "text": empty_text},
+            }
+        return {
+            "component": "VCard",
+            "props": {"variant": "tonal", "class": "mt-3"},
+            "content": [
+                {"component": "VCardTitle", "text": title},
+                {
+                    "component": "VCardText",
+                    "content": [
+                        {
+                            "component": "VTable",
+                            "props": {"density": "compact", "hover": True},
+                            "content": [
+                                {
+                                    "component": "thead",
+                                    "content": [
+                                        {
+                                            "component": "tr",
+                                            "content": [{"component": "th", "text": text} for text in headers],
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "tbody",
+                                    "content": [
+                                        {
+                                            "component": "tr",
+                                            "content": [
+                                                {"component": "td", "text": cell} for cell in row
+                                            ],
+                                        }
+                                        for row in rows
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
 
     def stop_service(self) -> None:
         """释放 HTTP 会话与缓存。"""
@@ -483,10 +818,12 @@ class Pthdtv(_PluginBase):
                 results = self._do_search(kw, mtype, page_num)
             except BtSiteError as exc:
                 self._last_error = self._safe_error(exc.message)
+                self._record_error(self._last_error)
                 logger.warning(f"【{self.plugin_name}】搜索失败：{self._last_error}")
                 return []
             except Exception as exc:  # pragma: no cover - 防御性兜底
                 self._last_error = self._safe_error(f"{type(exc).__name__}: {exc}")
+                self._record_error(self._last_error)
                 logger.warning(f"【{self.plugin_name}】搜索异常：{self._last_error}")
                 return []
             with self._cache_lock:
@@ -574,6 +911,8 @@ class Pthdtv(_PluginBase):
         """判断本次下载是否来自高清剧集网的搜索结果。"""
         if cookie:
             if cookie in self._owned_cookies:
+                return True
+            if "oefx_2132_" in cookie:
                 return True
             try:
                 client = self._get_client() if self._logged_in else None
@@ -695,6 +1034,203 @@ class Pthdtv(_PluginBase):
             return service, None
         return service, module
 
+    @eventmanager.register(EventType.DownloadAdded)
+    def download_added(self, event: Event) -> None:
+        """记录通过高清剧集网添加的下载，用于数据页统计。"""
+        try:
+            if not self._enabled or not event:
+                return
+            data = event.event_data
+            if isinstance(data, dict):
+                context = data.get("context")
+                hash_value = str(data.get("hash") or "")
+                episodes = data.get("episodes") or []
+            else:
+                context = getattr(data, "context", None)
+                hash_value = str(getattr(data, "hash", "") or "")
+                episodes = getattr(data, "episodes", None) or []
+            torrent = getattr(context, "torrent_info", None) if context is not None else None
+            if torrent is None:
+                return
+            labels = getattr(torrent, "labels", None) or []
+            if (getattr(torrent, "site_name", "") or "") != SITE_NAME and self.plugin_name not in labels:
+                return
+            media = getattr(context, "media_info", None) or getattr(context, "meta_info", None)
+            title = str(
+                getattr(media, "title", None)
+                or getattr(media, "name", None)
+                or getattr(torrent, "title", None)
+                or "未知"
+            )
+            episode_text = ""
+            if episodes:
+                try:
+                    episode_text = ",".join(f"E{int(item):02d}" for item in sorted({int(value) for value in episodes}))
+                except (TypeError, ValueError):
+                    episode_text = str(episodes)[:40]
+            self._record_download(title, episode_text, hash_value[:12])
+        except Exception as exc:
+            logger.debug(f"【{self.plugin_name}】记录下载统计失败：{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _default_stats() -> Dict[str, Any]:
+        """返回统计数据默认结构。"""
+        return {
+            "searches": 0,
+            "results": 0,
+            "downloads": 0,
+            "keyword_counts": {},
+            "downloaded_shows": {},
+            "daily": {},
+            "recent_searches": [],
+            "recent_downloads": [],
+            "last_search_at": "",
+            "last_error": "",
+        }
+
+    def _load_stats(self) -> Dict[str, Any]:
+        """从插件数据读取历史统计。"""
+        stats = self._default_stats()
+        try:
+            saved = self.get_data("stats")
+        except Exception:
+            saved = None
+        if isinstance(saved, dict):
+            for key, value in saved.items():
+                if key in ("keyword_counts", "downloaded_shows", "daily"):
+                    if isinstance(value, dict):
+                        stats[key] = value
+                elif key in ("recent_searches", "recent_downloads"):
+                    if isinstance(value, list):
+                        stats[key] = value[-20:]
+                elif key in ("searches", "results", "downloads"):
+                    stats[key] = _clamp_int(value, 0, 10 ** 9, 0)
+                elif key in ("last_search_at", "last_error"):
+                    stats[key] = str(value or "")
+        return stats
+
+    def _save_stats(self) -> None:
+        """持久化统计数据。"""
+        try:
+            self.save_data("stats", self._stats)
+        except Exception as exc:
+            logger.debug(f"【{self.plugin_name}】保存统计失败：{type(exc).__name__}: {exc}")
+
+    def _record_search(self, keyword: str, result_count: int) -> None:
+        """记录一次成功搜索。"""
+        with self._stats_lock:
+            stats = self._stats
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            stats["searches"] = int(stats.get("searches") or 0) + 1
+            stats["results"] = int(stats.get("results") or 0) + int(result_count or 0)
+            keywords = stats.setdefault("keyword_counts", {})
+            keywords[keyword] = int(keywords.get(keyword) or 0) + 1
+            daily = stats.setdefault("daily", {})
+            bucket = daily.setdefault(today, {"searches": 0, "results": 0, "downloads": 0})
+            bucket["searches"] = int(bucket.get("searches") or 0) + 1
+            bucket["results"] = int(bucket.get("results") or 0) + int(result_count or 0)
+            recent = stats.setdefault("recent_searches", [])
+            recent.insert(0, {"time": now.strftime("%Y-%m-%d %H:%M:%S"), "keyword": keyword, "results": int(result_count or 0)})
+            del recent[20:]
+            stats["last_search_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+            stats["last_error"] = ""
+            self._save_stats()
+
+    def _record_error(self, message: str) -> None:
+        """记录最近一次错误。"""
+        with self._stats_lock:
+            self._stats["last_error"] = message
+            self._save_stats()
+
+    def _record_download(self, title: str, episodes: str, hash_value: str) -> None:
+        """记录一次通过高清剧集网添加的下载。"""
+        with self._stats_lock:
+            stats = self._stats
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            stats["downloads"] = int(stats.get("downloads") or 0) + 1
+            shows = stats.setdefault("downloaded_shows", {})
+            shows[title] = int(shows.get(title) or 0) + 1
+            daily = stats.setdefault("daily", {})
+            bucket = daily.setdefault(today, {"searches": 0, "results": 0, "downloads": 0})
+            bucket["downloads"] = int(bucket.get("downloads") or 0) + 1
+            recent = stats.setdefault("recent_downloads", [])
+            recent.insert(0, {
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title,
+                "episodes": episodes or "-",
+                "hash": hash_value or "-",
+            })
+            del recent[20:]
+            self._save_stats()
+
+    def _torrent_url_base(self) -> str:
+        """返回供宿主下载种子附件的回调基础地址。"""
+        if self._callback_base_url:
+            return self._callback_base_url.rstrip("/")
+        port = getattr(runtime_settings, "PORT", None)
+        if port:
+            try:
+                return f"http://127.0.0.1:{int(port)}"
+            except (TypeError, ValueError):
+                pass
+        return str(getattr(runtime_settings, "APP_DOMAIN", "") or "").strip().rstrip("/")
+
+    def _token_secret(self) -> bytes:
+        """生成种子下载令牌的签名密钥。"""
+        raw = f"pthdtv|{self._base_url}|{self._username}|{self._password}".encode("utf-8")
+        return hashlib.sha256(raw).digest()
+
+    def _make_torrent_url(self, tid: Any, base: str) -> str:
+        """构造带有效期的插件种子下载地址。"""
+        exp = int(time.time()) + 7 * 86400
+        signature = hmac.new(self._token_secret(), f"{tid}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        plugin_id = self.__class__.__name__
+        return (
+            f"{base}/api/v1/plugin/{plugin_id}/torrent"
+            f"?tid={quote(str(tid))}&exp={exp}&token={signature}"
+        )
+
+    def _verify_torrent_token(self, tid: str, exp: int, token: str) -> bool:
+        """校验种子下载令牌。"""
+        try:
+            exp_value = int(exp)
+        except (TypeError, ValueError):
+            return False
+        if exp_value < int(time.time()):
+            return False
+        expected = hmac.new(self._token_secret(), f"{tid}:{exp_value}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return bool(token) and hmac.compare_digest(expected, str(token))
+
+    def get_torrent(self, tid: str, exp: int = 0, token: str = "") -> Any:
+        """按签名令牌延迟获取帖子中的种子附件。"""
+        from fastapi import HTTPException
+        from starlette.responses import Response
+
+        if not self._enabled:
+            raise HTTPException(status_code=404, detail="插件未启用")
+        if not self._verify_torrent_token(tid, exp, token):
+            raise HTTPException(status_code=403, detail="下载令牌无效或已过期")
+        try:
+            with self._search_lock:
+                client = self._get_client()
+                self._ensure_login(client)
+                thread = client.get_thread(tid)
+                attachments = thread.get("attachments") or []
+                if not attachments:
+                    raise HTTPException(status_code=404, detail="帖子中没有找到种子附件")
+                data = client.download_torrent(tid, attachments[0].get("aid"))
+        except HTTPException:
+            raise
+        except BtSiteError as exc:
+            raise HTTPException(status_code=502, detail=self._safe_error(exc.message)) from exc
+        return Response(
+            content=data,
+            media_type="application/x-bittorrent",
+            headers={"Content-Disposition": f'attachment; filename="pthdtv-{tid}.torrent"'},
+        )
+
     def test_connection(self) -> schemas.Response:
         """测试高清剧集网登录。"""
         if not self._username or not self._password:
@@ -759,10 +1295,8 @@ class Pthdtv(_PluginBase):
             client.login()
             self._logged_in = True
 
-    def _do_search(self, keyword: str, mtype: Any, page_num: int) -> List[TorrentInfo]:
-        """登录、搜索帖子、解析附件并构造 TorrentInfo 列表。"""
-        client = self._get_client()
-        self._ensure_login(client)
+    def _collect_posts(self, client: BtSiteClient, keyword: str, page_num: int) -> List[dict]:
+        """按配置页数收集论坛搜索帖子列表。"""
         posts: List[dict] = []
         seen_tids: set = set()
         for offset in range(self._max_pages):
@@ -801,77 +1335,118 @@ class Pthdtv(_PluginBase):
                 page_count = 1
             if forum_page >= page_count:
                 break
+        return posts
+
+    @staticmethod
+    def _title_has_quality(text: str) -> bool:
+        """判断标题中是否包含清晰度/编码等质量信息。"""
+        return bool(QUALITY_TEXT_RE.search(str(text or "")))
+
+    def _do_search(self, keyword: str, mtype: Any, page_num: int) -> List[TorrentInfo]:
+        """优先按帖子标题识别；标题信息不足时再进入帖子页/种子补充识别。"""
+        client = self._get_client()
+        self._ensure_login(client)
+        posts = self._collect_posts(client, keyword, page_num)
         torrents: List[TorrentInfo] = []
         seen_enclosures: set[str] = set()
         cookie = client.cookie_header()
+        base = self._torrent_url_base()
+        lazy_mode = bool(base)
+        fallback_count = 0
         for post in posts:
             if not isinstance(post, dict):
                 continue
             tid = post.get("tid")
             if not tid:
                 continue
-            try:
-                thread = client.get_thread(tid)
-            except BtSiteError as exc:
-                logger.debug(f"【{self.plugin_name}】读取帖子 {tid} 失败：{self._safe_error(exc.message)}")
-                continue
             post_title = str(post.get("title") or "").strip()
-            thread_title = str(thread.get("title") or "").strip()
-            base_title = thread_title or post_title
-            attachments = thread.get("attachments") or []
-            for attachment in attachments[: self._max_attachments]:
-                if not isinstance(attachment, dict):
-                    continue
-                aid = attachment.get("aid")
-                enclosure = str(attachment.get("download_url") or "").strip()
-                if not enclosure or enclosure in seen_enclosures:
-                    continue
+            attachment_name = ""
+            description = None
+            enclosure = ""
+            title = post_title
+            size = _parse_size_text(post_title)
+            quality_ok = self._title_has_quality(post_title)
+            need_thread = (not lazy_mode) or (not quality_ok) or size <= 0
+            if need_thread:
+                fallback_count += 1
                 try:
-                    torrent_bytes = client.download_torrent(tid, aid)
-                    meta: TorrentMeta = parse_torrent_bytes(torrent_bytes)
+                    thread = client.get_thread(tid)
                 except BtSiteError as exc:
-                    logger.debug(f"【{self.plugin_name}】下载种子 {tid}/{aid} 失败：{self._safe_error(exc.message)}")
+                    logger.debug(f"【{self.plugin_name}】读取帖子 {tid} 失败：{self._safe_error(exc.message)}")
                     continue
-                except BencodeError as exc:
-                    logger.debug(f"【{self.plugin_name}】种子 {tid}/{aid} 解析失败：{exc}")
+                thread_title = str(thread.get("title") or "").strip()
+                if thread_title and (not title or len(thread_title) > len(title) or not quality_ok):
+                    title = thread_title
+                attachments = thread.get("attachments") or []
+                if not attachments or not isinstance(attachments[0], dict):
                     continue
-                title = base_title or meta.name or str(attachment.get("filename") or "").removesuffix(".torrent")
-                if not title:
+                attachment = attachments[0]
+                enclosure = str(attachment.get("download_url") or "").strip()
+                attachment_name = str(attachment.get("filename") or "").strip()
+                if attachment_name:
+                    stem = attachment_name.removesuffix(".torrent")
+                    if stem and stem not in title:
+                        description = stem
+                size = _parse_size_text(attachment_name) or size or _parse_size_text(title)
+                quality_ok = self._title_has_quality(f"{title} {attachment_name}")
+                if not quality_ok or size <= 0:
+                    # 帖子标题和附件名仍缺少质量/体积信息时，下载种子解析内部文件名。
+                    try:
+                        torrent_bytes = client.download_torrent(tid, attachment.get("aid"))
+                        meta: TorrentMeta = parse_torrent_bytes(torrent_bytes)
+                        if meta.total_size:
+                            size = float(meta.total_size)
+                        file_text = " ".join(meta.files[:5])
+                        if not quality_ok and self._title_has_quality(f"{title} {attachment_name} {file_text}"):
+                            quality_ok = True
+                        parts = []
+                        if description:
+                            parts.append(description)
+                        elif meta.name and meta.name not in title:
+                            parts.append(meta.name)
+                        if len(meta.files) > 1:
+                            parts.append(f"共 {len(meta.files)} 个文件")
+                        if meta.info_hash:
+                            self._remember(self._owned_hashes, meta.info_hash)
+                        if parts:
+                            description = " · ".join(parts)
+                    except (BtSiteError, BencodeError) as exc:
+                        logger.debug(f"【{self.plugin_name}】补充解析种子 {tid} 失败：{self._safe_error(exc)}")
+            if not enclosure:
+                if not lazy_mode:
                     continue
-                description_parts = []
-                if meta.name and meta.name not in title:
-                    description_parts.append(meta.name)
-                if len(meta.files) > 1:
-                    description_parts.append(f"共 {len(meta.files)} 个文件")
-                if meta.info_hash:
-                    description_parts.append(meta.info_hash[:12])
-                self._remember(self._owned_cookies, cookie)
-                if meta.info_hash:
-                    self._remember(self._owned_hashes, meta.info_hash)
-                torrent = TorrentInfo(
-                    site=None,
-                    site_name=SITE_NAME,
-                    site_cookie=cookie,
-                    site_ua=client.user_agent or USER_AGENT,
-                    site_proxy=False,
-                    site_order=self._site_order,
-                    title=title,
-                    description=" · ".join(description_parts) or None,
-                    enclosure=enclosure,
-                    page_url=f"{self._base_url.rstrip('/')}/forum.php?mod=viewthread&tid={tid}",
-                    size=float(meta.total_size or 0),
-                    seeders=0,
-                    peers=0,
-                    grabs=0,
-                    pubdate=_normalize_pubdate(post.get("date")),
-                    pri_order=self._resource_priority,
-                    category=_infer_category(mtype, title),
-                    labels=[self.plugin_name],
-                )
-                seen_enclosures.add(enclosure)
-                torrents.append(torrent)
+                enclosure = self._make_torrent_url(tid, base)
+            if not enclosure or not title or enclosure in seen_enclosures:
+                continue
+            self._remember(self._owned_cookies, cookie)
+            torrent = TorrentInfo(
+                site=None,
+                site_name=SITE_NAME,
+                site_cookie=cookie,
+                site_ua=client.user_agent or USER_AGENT,
+                site_proxy=False,
+                site_order=self._site_order,
+                title=title,
+                description=description,
+                enclosure=enclosure,
+                page_url=f"{self._base_url.rstrip('/')}/forum.php?mod=viewthread&tid={tid}",
+                size=float(size or 0),
+                seeders=0,
+                peers=0,
+                grabs=0,
+                pubdate=_normalize_pubdate(post.get("date")),
+                pri_order=self._resource_priority,
+                category=_infer_category(mtype, title),
+                labels=[self.plugin_name],
+            )
+            seen_enclosures.add(enclosure)
+            torrents.append(torrent)
         self._last_error = ""
         self._last_search_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._last_search_count = len(torrents)
-        logger.info(f"高清剧集网搜索完成：关键词={keyword}，返回 {len(torrents)} 条资源")
+        self._record_search(keyword, len(torrents))
+        logger.info(
+            f"高清剧集网搜索完成：关键词={keyword}，返回 {len(torrents)} 条资源"
+            f"（帖子页补充识别 {fallback_count} 条）"
+        )
         return torrents
