@@ -197,3 +197,11 @@ def test_download_ownership_and_torrent_file_helpers():
     assert plugin._is_own_download(None, data) is True
     plugin._owned_cookies.add("oefx_2132_sid=abc")
     assert plugin._is_own_download("oefx_2132_sid=abc", b"not-a-torrent") is True
+    files = [
+        "Show.S01E15.2026.1080p.mkv",
+        "Show.S01E16.2026.1080p.mkv",
+        "更多电视剧集首发下载请访问 高清剧集网官网（www.BPHDTV.com）.png",
+    ]
+    assert plugin._derive_episodes_from_files(files) == {15, 16}
+    assert plugin._derive_episodes_from_files(["movie.mkv", "extra.mkv"]) == set()
+    assert plugin._derive_episodes_from_files(["Show.S01E13.mkv", "ad.png"]) == {13}

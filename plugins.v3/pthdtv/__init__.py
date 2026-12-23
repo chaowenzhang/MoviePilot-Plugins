@@ -96,7 +96,7 @@ class Pthdtv(_PluginBase):
     plugin_name = "高清剧集网"
     plugin_desc = "接入高清剧集网（pthdtv）作为 MoviePilot 搜索来源，支持优先从该站下载，未命中时回退其它站点。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtv_"
@@ -128,7 +128,6 @@ class Pthdtv(_PluginBase):
         self._last_search_count = 0
         self._owned_cookies: set[str] = set()
         self._owned_hashes: set[str] = set()
-        self._diag_download_calls: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -154,7 +153,6 @@ class Pthdtv(_PluginBase):
         self._last_search_count = 0
         self._owned_cookies = set()
         self._owned_hashes = set()
-        self._diag_download_calls = []
         if self._enabled:
             logger.info(
                 f"高清剧集网插件已启用：站点 {self._base_url}，"
@@ -183,13 +181,6 @@ class Pthdtv(_PluginBase):
                 "auth": "bear",
                 "summary": "测试高清剧集网登录",
                 "description": "使用当前插件配置的用户名和密码登录高清剧集网，返回登录结果。",
-            },
-            {
-                "path": "/diag",
-                "endpoint": self.diag,
-                "methods": ["GET"],
-                "auth": "bear",
-                "summary": "诊断下载接管",
             },
         ]
 
@@ -487,28 +478,6 @@ class Pthdtv(_PluginBase):
         """异步搜索入口：把同步站点请求放到线程池执行。"""
         return await asyncio.to_thread(self.search_torrents, **kwargs)
 
-    def diag(self) -> schemas.Response:
-        """临时诊断下载接管所需对象是否可用。"""
-        info: Dict[str, Any] = {
-            "module_keys": sorted(self.get_module().keys()),
-            "owned_cookies": len(self._owned_cookies),
-            "owned_hashes": len(self._owned_hashes),
-        }
-        try:
-            helper = DownloaderHelper()
-            configs = helper.get_configs()
-            info["configs"] = list(configs.keys())
-            service, module = self._resolve_downloader_module("qb")
-            info["service_type"] = getattr(service, "type", None) if service else None
-            info["service_name"] = getattr(service, "name", None) if service else None
-            info["module_class"] = type(module).__name__ if module else None
-            info["module_has_download"] = bool(module and callable(getattr(module, "download", None)))
-            info["services"] = list(helper.get_services().keys())
-            info["download_calls"] = self._diag_download_calls[-5:]
-        except Exception as exc:
-            info["error"] = f"{type(exc).__name__}: {exc}"
-        return schemas.Response(success=True, message="ok", data=info)
-
     def download(
         self,
         content: Any,
@@ -525,42 +494,27 @@ class Pthdtv(_PluginBase):
         **kwargs: Any,
     ) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], str]]:
         """接管高清剧集网种子的下载，排除广告图片等非视频附件。"""
-        call_info: Dict[str, Any] = {
-            "enabled": self._enabled,
-            "cookie_len": len(cookie or ""),
-            "cookie_in_owned": bool(cookie and cookie in self._owned_cookies),
-            "downloader": downloader,
-            "content_type": type(content).__name__,
-        }
-        self._diag_download_calls.append(call_info)
-        if len(self._diag_download_calls) > 20:
-            del self._diag_download_calls[:-20]
+        if not self._enabled or not self._is_own_download(cookie, content):
+            return None
         try:
-            if not self._enabled:
-                call_info["return"] = "disabled"
-                return None
-            info_hash = self._content_info_hash(content)
-            call_info["info_hash"] = info_hash[:12]
-            call_info["hash_owned"] = bool(info_hash and info_hash in self._owned_hashes)
-            if not self._is_own_download(cookie, content):
-                call_info["return"] = "not_owned"
-                return None
             service, module = self._resolve_downloader_module(downloader)
             if not service or not module:
-                call_info["return"] = "no_module"
                 logger.warning("高清剧集网未能定位可用下载器，回退宿主默认下载流程")
                 return None
             effective_episodes = episodes
             effective_selection = episode_selection
             if not effective_episodes:
-                # 电影或整包下载时宿主默认整包选中；仅当种子内只有一个视频文件时，
-                # 借用一个虚拟目标集触发文件选择，把广告等非视频附件排除。
+                # 手动整包下载时宿主不传集数；从种子内视频文件名推导集号，
+                # 让宿主选集逻辑只保留视频文件，把广告图片等非视频附件排除。
                 files = self._content_files(content)
-                video_count = self._count_video_files(files)
-                if video_count != 1:
-                    call_info["return"] = f"no_single_video:{video_count}"
-                    return None
-                effective_episodes = {1}
+                derived = self._derive_episodes_from_files(files)
+                if derived:
+                    effective_episodes = derived
+                else:
+                    video_count = self._count_video_files(files)
+                    if video_count != 1:
+                        return None
+                    effective_episodes = {1}
                 effective_selection = None
             call_kwargs: Dict[str, Any] = {
                 "content": content,
@@ -583,8 +537,6 @@ class Pthdtv(_PluginBase):
             except (TypeError, ValueError):
                 pass
             result = module.download(**call_kwargs)
-            call_info["return"] = "called_module"
-            call_info["result"] = str(result)[:200] if result else None
             if result:
                 _name, torrent_hash, _layout, message = result
                 if torrent_hash:
@@ -596,7 +548,6 @@ class Pthdtv(_PluginBase):
                     logger.warning(f"高清剧集网下载提交失败：{self._safe_error(message)}")
             return result
         except Exception as exc:
-            call_info["return"] = f"exception:{type(exc).__name__}:{self._safe_error(exc)}"
             logger.warning(f"高清剧集网接管下载异常，回退宿主默认下载流程：{type(exc).__name__}: {self._safe_error(exc)}")
             return None
 
@@ -675,6 +626,28 @@ class Pthdtv(_PluginBase):
         """统计种子内的视频文件数量。"""
         extensions = self._video_extensions()
         return sum(1 for name in files if Path(str(name)).suffix.lower() in extensions)
+
+    def _derive_episodes_from_files(self, files: List[str]) -> set:
+        """从种子内所有视频文件名推导集号；存在无集号视频时返回空集合。"""
+        extensions = self._video_extensions()
+        videos = [str(name) for name in files if Path(str(name)).suffix.lower() in extensions]
+        if not videos:
+            return set()
+        episodes: set[int] = set()
+        patterns = (
+            re.compile(r"[Ss]\d{1,2}[ ._-]*[Ee](\d{1,3})"),
+            re.compile(r"(?:^|[._\-\s\[])E(\d{1,3})(?!\d)"),
+            re.compile(r"第\s*(\d{1,3})\s*集"),
+        )
+        for name in videos:
+            base = Path(name).name
+            found: set[int] = set()
+            for pattern in patterns:
+                found.update(int(value) for value in pattern.findall(base))
+            if not found:
+                return set()
+            episodes.update(found)
+        return episodes
 
     @staticmethod
     def _augment_custom_words(custom_words: Optional[str]) -> str:
