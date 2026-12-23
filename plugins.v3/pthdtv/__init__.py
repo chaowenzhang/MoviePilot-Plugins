@@ -96,7 +96,7 @@ class Pthdtv(_PluginBase):
     plugin_name = "高清剧集网"
     plugin_desc = "接入高清剧集网（pthdtv）作为 MoviePilot 搜索来源，支持优先从该站下载，未命中时回退其它站点。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtv_"
@@ -115,6 +115,7 @@ class Pthdtv(_PluginBase):
         self._site_order = 0
         self._resource_priority = 100
         self._max_posts = 10
+        self._max_pages = 1
         self._max_attachments = 2
 
         self._client: Optional[BtSiteClient] = None
@@ -143,7 +144,8 @@ class Pthdtv(_PluginBase):
         self._cache_ttl = _clamp_int(config.get("cache_ttl"), 0, 3600, 300)
         self._site_order = _clamp_int(config.get("site_order"), 0, 999, 0)
         self._resource_priority = _clamp_int(config.get("resource_priority"), 0, 999, 100)
-        self._max_posts = _clamp_int(config.get("max_posts"), 1, 50, 10)
+        self._max_posts = _clamp_int(config.get("max_posts"), 1, 100, 10)
+        self._max_pages = _clamp_int(config.get("max_pages"), 1, 10, 1)
         self._max_attachments = _clamp_int(config.get("max_attachments"), 1, 10, 2)
         self._reset_client()
         with self._cache_lock:
@@ -323,7 +325,23 @@ class Pthdtv(_PluginBase):
                                             "model": "max_posts",
                                             "label": "单次最多处理帖子数",
                                             "type": "number",
-                                            "hint": "默认 10，越大越慢。",
+                                            "hint": "默认 10，越大越慢；可调到 50-100 覆盖更多历史帖子。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "max_pages",
+                                            "label": "最多搜索页数",
+                                            "type": "number",
+                                            "hint": "默认 1；设为 2 可覆盖更早的帖子（更慢）。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -377,6 +395,7 @@ class Pthdtv(_PluginBase):
             "site_order": 0,
             "resource_priority": 100,
             "max_posts": 10,
+            "max_pages": 1,
             "max_attachments": 2,
         }
 
@@ -744,23 +763,48 @@ class Pthdtv(_PluginBase):
         """登录、搜索帖子、解析附件并构造 TorrentInfo 列表。"""
         client = self._get_client()
         self._ensure_login(client)
-        try:
-            result = client.search(keyword, page=page_num + 1)
-        except BtSiteError as exc:
-            if "登录状态已失效" not in exc.message:
-                raise
-            self._reset_client()
-            client = self._get_client()
-            self._ensure_login(client)
-            result = client.search(keyword, page=page_num + 1)
-
-        items = result.get("items") if isinstance(result, dict) else []
-        if not isinstance(items, list):
-            items = []
+        posts: List[dict] = []
+        seen_tids: set = set()
+        for offset in range(self._max_pages):
+            forum_page = page_num + 1 + offset
+            try:
+                result = client.search(keyword, page=forum_page)
+            except BtSiteError as exc:
+                if offset == 0 and "登录状态已失效" in exc.message:
+                    self._reset_client()
+                    client = self._get_client()
+                    self._ensure_login(client)
+                    result = client.search(keyword, page=forum_page)
+                elif offset == 0:
+                    raise
+                else:
+                    logger.warning(f"【{self.plugin_name}】搜索第 {forum_page} 页失败：{self._safe_error(exc.message)}")
+                    break
+            items = result.get("items") if isinstance(result, dict) else []
+            if not isinstance(items, list) or not items:
+                break
+            for post in items:
+                if not isinstance(post, dict):
+                    continue
+                tid = post.get("tid")
+                if not tid or tid in seen_tids:
+                    continue
+                seen_tids.add(tid)
+                posts.append(post)
+                if len(posts) >= self._max_posts:
+                    break
+            if len(posts) >= self._max_posts:
+                break
+            try:
+                page_count = int(result.get("page_count") or 1) if isinstance(result, dict) else 1
+            except (TypeError, ValueError):
+                page_count = 1
+            if forum_page >= page_count:
+                break
         torrents: List[TorrentInfo] = []
         seen_enclosures: set[str] = set()
         cookie = client.cookie_header()
-        for post in items[: self._max_posts]:
+        for post in posts:
             if not isinstance(post, dict):
                 continue
             tid = post.get("tid")
