@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+"""高清剧集网插件纯逻辑与搜索流程单元测试。"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+PLUGINS_V3 = Path(__file__).resolve().parents[3] / "plugins.v3"
+if str(PLUGINS_V3) not in sys.path:
+    sys.path.insert(0, str(PLUGINS_V3))
+
+from pthdtv import Pthdtv  # noqa: E402
+from pthdtv.bt_torrent import BencodeError, parse_torrent_bytes  # noqa: E402
+from app.schemas.types import MediaType  # noqa: E402
+
+
+def _bencode(value) -> bytes:
+    """测试用最小 bencode 编码器。"""
+    if isinstance(value, int):
+        return b"i" + str(value).encode() + b"e"
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    if isinstance(value, bytes):
+        return str(len(value)).encode() + b":" + value
+    if isinstance(value, list):
+        return b"l" + b"".join(_bencode(item) for item in value) + b"e"
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda pair: pair[0])
+        return b"d" + b"".join(_bencode(key) + _bencode(val) for key, val in items) + b"e"
+    raise TypeError(type(value))
+
+
+def _torrent_bytes(name: str = "Qing.Yu.Nian.S02.2024.2160p.WEB-DL", size: int = 1024) -> bytes:
+    """构造一个单文件 torrent。"""
+    return _bencode({
+        "announce": "https://tracker.example/announce",
+        "info": {
+            "length": size,
+            "name": name,
+            "piece length": 16384,
+            "pieces": b"0" * 20,
+            "private": 1,
+        },
+    })
+
+
+class FakeClient:
+    """模拟 BtSiteClient，避免测试依赖真实站点。"""
+
+    def __init__(self):
+        self.search_calls = []
+        self.user_agent = "FakeUA"
+        self._cookie = "oefx_2132_sid=abc123; oefx_2132_auth=xyz"
+
+    def login(self):
+        return {"ok": True}
+
+    def cookie_header(self):
+        return self._cookie
+
+    def search(self, keyword: str, page: int = 1):
+        self.search_calls.append((keyword, page))
+        return {
+            "items": [
+                {
+                    "tid": 214656,
+                    "title": "庆余年.第二季[杜比视界版本][第01-25集][中文字幕].Joy.of.Life.S02.2024.2160p.WEB-DL",
+                    "date": "2026-1-7 21:59",
+                }
+            ],
+            "total": 1,
+            "page_count": 1,
+        }
+
+    def get_thread(self, tid):
+        return {
+            "tid": tid,
+            "title": "庆余年.第二季[杜比视界版本][第01-25集][中文字幕].Joy.of.Life.S02.2024.2160p.WEB-DL",
+            "attachments": [
+                {
+                    "aid": 215846,
+                    "filename": "Joy.of.Life.S02.2024.2160p.WEB-DL.H265-ColorTV.torrent",
+                    "download_url": "https://10002.baidubaidu.win/forum.php?mod=attachment&aid=215846",
+                }
+            ],
+        }
+
+    def download_torrent(self, tid, aid=None):
+        return _torrent_bytes(size=2048)
+
+
+def test_parse_torrent_bytes_extracts_metadata():
+    data = _torrent_bytes(size=4096)
+    meta = parse_torrent_bytes(data)
+    assert meta.name == "Qing.Yu.Nian.S02.2024.2160p.WEB-DL"
+    assert meta.total_size == 4096
+    assert meta.private is True
+    assert len(meta.info_hash) == 40
+    assert meta.announce == ["https://tracker.example/announce"]
+
+
+def test_parse_torrent_bytes_rejects_invalid_data():
+    raised = False
+    try:
+        parse_torrent_bytes(b"not a torrent")
+    except BencodeError:
+        raised = True
+    assert raised
+
+
+def _new_plugin() -> Pthdtv:
+    """绕过宿主运行上下文，直接构造用于纯逻辑测试的插件实例。"""
+    plugin = object.__new__(Pthdtv)
+    plugin._client = None
+    plugin._client_lock = threading.RLock()
+    plugin._logged_in = False
+    plugin._search_lock = threading.RLock()
+    plugin._cache_lock = threading.RLock()
+    plugin._search_cache = {}
+    plugin._last_error = ""
+    plugin._last_search_at = ""
+    plugin._last_search_count = 0
+    return plugin
+
+
+def _make_plugin() -> Pthdtv:
+    plugin = _new_plugin()
+    plugin.init_plugin({
+        "enabled": True,
+        "base_url": "https://10002.baidubaidu.win",
+        "username": "tester",
+        "password": "secret",
+        "cache_ttl": 300,
+        "site_order": 0,
+        "resource_priority": 100,
+        "max_posts": 10,
+        "max_attachments": 2,
+    })
+    plugin._client = FakeClient()
+    plugin._logged_in = True
+    return plugin
+
+
+def test_search_torrents_builds_torrent_info_and_uses_cache():
+    plugin = _make_plugin()
+    results = plugin.search_torrents(site={}, keyword="庆余年", mtype=MediaType.TV, page=0)
+    assert len(results) == 1
+    torrent = results[0]
+    assert torrent.site_name == "高清剧集网"
+    assert torrent.title.startswith("庆余年.第二季")
+    assert torrent.enclosure == "https://10002.baidubaidu.win/forum.php?mod=attachment&aid=215846"
+    assert torrent.page_url.endswith("forum.php?mod=viewthread&tid=214656")
+    assert torrent.size == 2048.0
+    assert torrent.site_cookie == "oefx_2132_sid=abc123; oefx_2132_auth=xyz"
+    assert torrent.site_ua == "FakeUA"
+    assert torrent.site_order == 0
+    assert torrent.pri_order == 100
+    assert torrent.category == "电视剧"
+    assert torrent.pubdate == "2026-01-07 21:59:00"
+    # 第二次命中缓存，不再访问站点
+    cached = plugin.search_torrents(site={}, keyword="庆余年", mtype=MediaType.TV, page=0)
+    assert len(cached) == 1
+    assert len(plugin._client.search_calls) == 1
+
+
+def test_get_module_respects_enabled_state():
+    plugin = _new_plugin()
+    plugin.init_plugin({"enabled": False})
+    assert plugin.get_module() == {}
+    plugin.init_plugin({"enabled": True, "username": "tester", "password": "secret"})
+    module = plugin.get_module()
+    assert set(module) == {"search_torrents", "async_search_torrents"}

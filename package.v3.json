@@ -1,0 +1,15 @@
+{
+  "Pthdtv": {
+    "name": "高清剧集网",
+    "description": "接入高清剧集网（pthdtv）作为 MoviePilot 搜索来源，支持优先从该站下载，未命中时回退其它站点。",
+    "labels": "站点",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "chaowenzhang",
+    "level": 1,
+    "system_version": ">=3.3.0",
+    "history": {
+      "v1.0.0": "首次发布：支持高清剧集网登录搜索、帖子种子解析与优先排序。"
+    }
+  }
+}
