@@ -535,69 +535,70 @@ class Pthdtv(_PluginBase):
         self._diag_download_calls.append(call_info)
         if len(self._diag_download_calls) > 20:
             del self._diag_download_calls[:-20]
-        if not self._enabled:
-            call_info["return"] = "disabled"
-            return None
-        info_hash = self._content_info_hash(content)
-        call_info["info_hash"] = info_hash[:12]
-        call_info["hash_owned"] = bool(info_hash and info_hash in self._owned_hashes)
-        if not self._is_own_download(cookie, content):
-            call_info["return"] = "not_owned"
-            return None
-        service, module = self._resolve_downloader_module(downloader)
-        if not service or not module:
-            call_info["return"] = "no_module"
-            logger.warning("高清剧集网未能定位可用下载器，回退宿主默认下载流程")
-            return None
-        effective_episodes = episodes
-        effective_selection = episode_selection
-        if not effective_episodes:
-            # 电影或整包下载时宿主默认整包选中；仅当种子内只有一个视频文件时，
-            # 借用一个虚拟目标集触发文件选择，把广告等非视频附件排除。
-            files = self._content_files(content)
-            video_count = self._count_video_files(files)
-            if video_count != 1:
+        try:
+            if not self._enabled:
+                call_info["return"] = "disabled"
                 return None
-            effective_episodes = {1}
-            effective_selection = None
-        call_kwargs: Dict[str, Any] = {
-            "content": content,
-            "download_dir": download_dir,
-            "cookie": cookie or "",
-            "episodes": effective_episodes,
-            "category": category,
-            "label": label,
-            "downloader": downloader,
-            "custom_words": self._augment_custom_words(custom_words),
-            "episode_selection": effective_selection,
-            "confirmed_selection": confirmed_selection,
-            "user_specified": user_specified,
-        }
-        call_kwargs.update(kwargs)
-        try:
-            signature = inspect.signature(module.download)
-            if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
-                call_kwargs = {key: value for key, value in call_kwargs.items() if key in signature.parameters}
-        except (TypeError, ValueError):
-            pass
-        try:
+            info_hash = self._content_info_hash(content)
+            call_info["info_hash"] = info_hash[:12]
+            call_info["hash_owned"] = bool(info_hash and info_hash in self._owned_hashes)
+            if not self._is_own_download(cookie, content):
+                call_info["return"] = "not_owned"
+                return None
+            service, module = self._resolve_downloader_module(downloader)
+            if not service or not module:
+                call_info["return"] = "no_module"
+                logger.warning("高清剧集网未能定位可用下载器，回退宿主默认下载流程")
+                return None
+            effective_episodes = episodes
+            effective_selection = episode_selection
+            if not effective_episodes:
+                # 电影或整包下载时宿主默认整包选中；仅当种子内只有一个视频文件时，
+                # 借用一个虚拟目标集触发文件选择，把广告等非视频附件排除。
+                files = self._content_files(content)
+                video_count = self._count_video_files(files)
+                if video_count != 1:
+                    call_info["return"] = f"no_single_video:{video_count}"
+                    return None
+                effective_episodes = {1}
+                effective_selection = None
+            call_kwargs: Dict[str, Any] = {
+                "content": content,
+                "download_dir": download_dir,
+                "cookie": cookie or "",
+                "episodes": effective_episodes,
+                "category": category,
+                "label": label,
+                "downloader": downloader,
+                "custom_words": self._augment_custom_words(custom_words),
+                "episode_selection": effective_selection,
+                "confirmed_selection": confirmed_selection,
+                "user_specified": user_specified,
+            }
+            call_kwargs.update(kwargs)
+            try:
+                signature = inspect.signature(module.download)
+                if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
+                    call_kwargs = {key: value for key, value in call_kwargs.items() if key in signature.parameters}
+            except (TypeError, ValueError):
+                pass
             result = module.download(**call_kwargs)
+            call_info["return"] = "called_module"
+            call_info["result"] = str(result)[:200] if result else None
+            if result:
+                _name, torrent_hash, _layout, message = result
+                if torrent_hash:
+                    logger.info(
+                        f"高清剧集网已过滤广告/非视频附件并提交下载：{torrent_hash[:12]}，"
+                        f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，{message}"
+                    )
+                else:
+                    logger.warning(f"高清剧集网下载提交失败：{self._safe_error(message)}")
+            return result
         except Exception as exc:
             call_info["return"] = f"exception:{type(exc).__name__}:{self._safe_error(exc)}"
             logger.warning(f"高清剧集网接管下载异常，回退宿主默认下载流程：{type(exc).__name__}: {self._safe_error(exc)}")
             return None
-        call_info["return"] = "called_module"
-        call_info["result"] = str(result)[:200] if result else None
-        if result:
-            _name, torrent_hash, _layout, message = result
-            if torrent_hash:
-                logger.info(
-                    f"高清剧集网已过滤广告/非视频附件并提交下载：{torrent_hash[:12]}，"
-                    f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，{message}"
-                )
-            else:
-                logger.warning(f"高清剧集网下载提交失败：{self._safe_error(message)}")
-        return result
 
     def _is_own_download(self, cookie: Optional[str], content: Any) -> bool:
         """判断本次下载是否来自高清剧集网的搜索结果。"""
