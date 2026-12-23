@@ -9,22 +9,37 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from pathlib import Path
+
 from app import schemas
 from app.schemas.types import MediaType
+from app.sdk.config import settings as runtime_settings
 from app.sdk.logging import logger
 from app.sdk.media import TorrentInfo
 from app.sdk.plugin import _PluginBase
+from app.sdk.services import DownloaderHelper
 
 from .bt_site import DEFAULT_BASE, USER_AGENT, BtSiteClient, BtSiteError
 from .bt_torrent import BencodeError, TorrentMeta, parse_torrent_bytes
 
 SITE_NAME = "高清剧集网"
+# 用自定义识别词把高清剧集网的广告图片/文本标记成不存在的 S99E99，
+# 让宿主的选集逻辑把它们判定为非目标文件，从而不下载。
+AD_CUSTOM_WORDS = (
+    "高清剧集网 => S99E99",
+    "更多电视剧集 => S99E99",
+)
+FALLBACK_VIDEO_EXTS = {
+    ".mp4", ".mkv", ".ts", ".iso", ".rmvb", ".avi", ".mov", ".mpeg", ".mpg",
+    ".wmv", ".3gp", ".asf", ".m4v", ".flv", ".m2ts", ".strm", ".tp", ".f4v",
+}
 
 
 def _clamp_int(value: Any, minimum: int, maximum: int, default: int) -> int:
@@ -81,7 +96,7 @@ class Pthdtv(_PluginBase):
     plugin_name = "高清剧集网"
     plugin_desc = "接入高清剧集网（pthdtv）作为 MoviePilot 搜索来源，支持优先从该站下载，未命中时回退其它站点。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtv_"
@@ -111,6 +126,8 @@ class Pthdtv(_PluginBase):
         self._last_error = ""
         self._last_search_at = ""
         self._last_search_count = 0
+        self._owned_cookies: set[str] = set()
+        self._owned_hashes: set[str] = set()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -134,6 +151,8 @@ class Pthdtv(_PluginBase):
         self._last_error = ""
         self._last_search_at = ""
         self._last_search_count = 0
+        self._owned_cookies = set()
+        self._owned_hashes = set()
         if self._enabled:
             logger.info(
                 f"高清剧集网插件已启用：站点 {self._base_url}，"
@@ -409,6 +428,7 @@ class Pthdtv(_PluginBase):
         return {
             "search_torrents": self.search_torrents,
             "async_search_torrents": self.async_search_torrents,
+            "download": self.download,
         }
 
     def search_torrents(
@@ -457,6 +477,178 @@ class Pthdtv(_PluginBase):
     async def async_search_torrents(self, **kwargs: Any) -> List[TorrentInfo]:
         """异步搜索入口：把同步站点请求放到线程池执行。"""
         return await asyncio.to_thread(self.search_torrents, **kwargs)
+
+    def download(
+        self,
+        content: Any,
+        download_dir: Any,
+        cookie: Optional[str],
+        episodes: Any = None,
+        category: Optional[str] = None,
+        label: Optional[str] = None,
+        downloader: Optional[str] = None,
+        custom_words: Optional[str] = None,
+        episode_selection: Any = None,
+        confirmed_selection: Any = None,
+        user_specified: bool = False,
+        **kwargs: Any,
+    ) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], str]]:
+        """接管高清剧集网种子的下载，排除广告图片等非视频附件。"""
+        if not self._enabled or not self._is_own_download(cookie, content):
+            return None
+        service, module = self._resolve_downloader_module(downloader)
+        if not service or not module:
+            logger.warning("高清剧集网未能定位可用下载器，回退宿主默认下载流程")
+            return None
+        effective_episodes = episodes
+        effective_selection = episode_selection
+        if not effective_episodes:
+            # 电影或整包下载时宿主默认整包选中；仅当种子内只有一个视频文件时，
+            # 借用一个虚拟目标集触发文件选择，把广告等非视频附件排除。
+            files = self._content_files(content)
+            video_count = self._count_video_files(files)
+            if video_count != 1:
+                return None
+            effective_episodes = {1}
+            effective_selection = None
+        call_kwargs: Dict[str, Any] = {
+            "content": content,
+            "download_dir": download_dir,
+            "cookie": cookie or "",
+            "episodes": effective_episodes,
+            "category": category,
+            "label": label,
+            "downloader": downloader,
+            "custom_words": self._augment_custom_words(custom_words),
+            "episode_selection": effective_selection,
+            "confirmed_selection": confirmed_selection,
+            "user_specified": user_specified,
+        }
+        call_kwargs.update(kwargs)
+        try:
+            signature = inspect.signature(module.download)
+            if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()):
+                call_kwargs = {key: value for key, value in call_kwargs.items() if key in signature.parameters}
+        except (TypeError, ValueError):
+            pass
+        try:
+            result = module.download(**call_kwargs)
+        except Exception as exc:
+            logger.warning(f"高清剧集网接管下载异常，回退宿主默认下载流程：{type(exc).__name__}: {self._safe_error(exc)}")
+            return None
+        if result:
+            _name, torrent_hash, _layout, message = result
+            if torrent_hash:
+                logger.info(
+                    f"高清剧集网已过滤广告/非视频附件并提交下载：{torrent_hash[:12]}，"
+                    f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，{message}"
+                )
+            else:
+                logger.warning(f"高清剧集网下载提交失败：{self._safe_error(message)}")
+        return result
+
+    def _is_own_download(self, cookie: Optional[str], content: Any) -> bool:
+        """判断本次下载是否来自高清剧集网的搜索结果。"""
+        if cookie:
+            if cookie in self._owned_cookies:
+                return True
+            try:
+                client = self._get_client() if self._logged_in else None
+                if client is not None and cookie == client.cookie_header():
+                    return True
+            except Exception:
+                pass
+        info_hash = self._content_info_hash(content)
+        return bool(info_hash and info_hash in self._owned_hashes)
+
+    @staticmethod
+    def _remember(store: set, value: Optional[str], limit: int = 500) -> None:
+        """把近期使用过的值记入有上限的集合。"""
+        if not value:
+            return
+        store.add(value)
+        while len(store) > limit:
+            store.pop()
+
+    def _content_bytes(self, content: Any) -> Optional[bytes]:
+        """从下载内容中读取种子字节（支持 bytes 与本地路径）。"""
+        if isinstance(content, (bytes, bytearray)):
+            return bytes(content)
+        if isinstance(content, Path):
+            try:
+                return content.read_bytes()
+            except OSError:
+                return None
+        if isinstance(content, str) and not content.startswith("magnet:") and len(content) < 4096:
+            try:
+                path = Path(content)
+                if path.is_file():
+                    return path.read_bytes()
+            except OSError:
+                return None
+        return None
+
+    def _content_info_hash(self, content: Any) -> str:
+        """解析下载内容对应的种子 info_hash。"""
+        data = self._content_bytes(content)
+        if not data:
+            return ""
+        try:
+            return parse_torrent_bytes(data).info_hash
+        except BencodeError:
+            return ""
+
+    def _content_files(self, content: Any) -> List[str]:
+        """解析下载内容里的文件路径列表。"""
+        data = self._content_bytes(content)
+        if not data:
+            return []
+        try:
+            return list(parse_torrent_bytes(data).files)
+        except BencodeError:
+            return []
+
+    @staticmethod
+    def _video_extensions() -> set[str]:
+        """返回宿主配置的媒体文件后缀集合。"""
+        try:
+            configured = getattr(runtime_settings, "RMT_MEDIAEXT", None) or []
+            extensions = {str(item).lower() for item in configured if str(item).strip()}
+        except Exception:
+            extensions = set()
+        return extensions or set(FALLBACK_VIDEO_EXTS)
+
+    def _count_video_files(self, files: List[str]) -> int:
+        """统计种子内的视频文件数量。"""
+        extensions = self._video_extensions()
+        return sum(1 for name in files if Path(str(name)).suffix.lower() in extensions)
+
+    @staticmethod
+    def _augment_custom_words(custom_words: Optional[str]) -> str:
+        """在宿主传入的识别词后追加广告标记规则，保留全局识别词语义。"""
+        rules = "\n".join(AD_CUSTOM_WORDS)
+        base = (custom_words or "").strip()
+        if base:
+            return f"{base}\n{rules}"
+        return f"@global\n{rules}"
+
+    @staticmethod
+    def _resolve_downloader_module(downloader: Optional[str]) -> Tuple[Any, Any]:
+        """解析下载器服务及其内置模块实例。"""
+        helper = DownloaderHelper()
+        service = helper.get_service(downloader) if downloader else None
+        if not service:
+            configs = helper.get_configs()
+            if not configs:
+                return None, None
+            name = downloader
+            if not name:
+                name = next((key for key, conf in configs.items() if getattr(conf, "default", False)), next(iter(configs)))
+            service = helper.get_service(name)
+        module = getattr(service, "module", None) if service else None
+        if not module or not callable(getattr(module, "download", None)):
+            return service, None
+        return service, module
 
     def test_connection(self) -> schemas.Response:
         """测试高清剧集网登录。"""
@@ -583,6 +775,9 @@ class Pthdtv(_PluginBase):
                     description_parts.append(f"共 {len(meta.files)} 个文件")
                 if meta.info_hash:
                     description_parts.append(meta.info_hash[:12])
+                self._remember(self._owned_cookies, cookie)
+                if meta.info_hash:
+                    self._remember(self._owned_hashes, meta.info_hash)
                 torrent = TorrentInfo(
                     site=None,
                     site_name=SITE_NAME,

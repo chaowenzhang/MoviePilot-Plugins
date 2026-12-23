@@ -122,6 +122,8 @@ def _new_plugin() -> Pthdtv:
     plugin._last_error = ""
     plugin._last_search_at = ""
     plugin._last_search_count = 0
+    plugin._owned_cookies = set()
+    plugin._owned_hashes = set()
     return plugin
 
 
@@ -171,4 +173,27 @@ def test_get_module_respects_enabled_state():
     assert plugin.get_module() == {}
     plugin.init_plugin({"enabled": True, "username": "tester", "password": "secret"})
     module = plugin.get_module()
-    assert set(module) == {"search_torrents", "async_search_torrents"}
+    assert set(module) == {"search_torrents", "async_search_torrents", "download"}
+
+
+def test_augment_custom_words_preserves_global_and_appends_ad_rules():
+    assert Pthdtv._augment_custom_words(None).startswith("@global\n")
+    assert "高清剧集网 => S99E99" in Pthdtv._augment_custom_words("")
+    merged = Pthdtv._augment_custom_words("foo => bar")
+    assert merged.startswith("foo => bar\n")
+    assert "更多电视剧集 => S99E99" in merged
+
+
+def test_download_ownership_and_torrent_file_helpers():
+    plugin = _make_plugin()
+    data = _torrent_bytes(size=1024)
+    from pthdtv.bt_torrent import parse_torrent_bytes
+    meta = parse_torrent_bytes(data)
+    assert plugin._content_info_hash(data) == meta.info_hash
+    assert plugin._content_files(data) == ["Qing.Yu.Nian.S02.2024.2160p.WEB-DL"]
+    assert plugin._count_video_files(["a.mkv", "ad.png", "b.srt"]) == 1
+    assert plugin._is_own_download(None, data) is False
+    plugin._owned_hashes.add(meta.info_hash)
+    assert plugin._is_own_download(None, data) is True
+    plugin._owned_cookies.add("oefx_2132_sid=abc")
+    assert plugin._is_own_download("oefx_2132_sid=abc", b"not-a-torrent") is True
