@@ -12,6 +12,8 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 - 插件运行时通过 MoviePilot 公开 SDK `app.sdk.services.StorageHelper` 实时读取该存储实例的最新 `config`（`url`、`token` 或 `username`/`password`），不会把凭据重复保存到插件配置，也不缓存过期凭据。日志和异常中的 token、账号密码、带敏感参数的 URL 会脱敏。
 - 云收藏优先直接把磁力链接（由种子 `info_hash`、名称与 `trackers` 组装）提交给 OpenList/光鸭；光鸭会按 BT 任务解析出真实媒体文件。签名取种地址主要用于 MoviePilot 宿主拉取种子附件（可配置 `callback_base_url` 或使用可访问的 `APP_DOMAIN`）。
 
+- 搜索结果在返回前按分辨率（2160p > 1080p）、HDR/杜比视界、50/60fps、片源（REMUX/BluRay/WEB-DL）、编码、音轨与体积综合排序，高画质资源优先；若需更精细的取舍仍可在 MoviePilot 过滤规则中用 `>` 配置优先级层级。
+
 ## MoviePilot 两套目录设置
 
 在 OpenList 中准备两个不同的路径（都是 OpenList 路径，必须以 `/` 开头，不能是根目录 `/`，不能相同或互相嵌套）：

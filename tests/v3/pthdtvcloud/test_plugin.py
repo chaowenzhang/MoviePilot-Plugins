@@ -1143,6 +1143,30 @@ def test_download_recognizes_site_cookie_marker_after_search(monkeypatch):
 # ---------------------------------------------------------------------------
 # 统计、日志脱敏、搜索与测试连接
 # ---------------------------------------------------------------------------
+def test_search_results_sorted_by_quality(monkeypatch):
+    """同一标题下高画质（HDR/50fps/较大体积）资源应排在前面，供 MP 优先选中。"""
+    class _Client(FakeBtClient):
+        def search(self, keyword, page=1):
+            return {
+                "items": [
+                    {"tid": 1, "title": "广州风云[第17-18集].Show.S01.2026.2160p.HDR.DDP5.1-MiniTV 2.52GB", "date": "2026-12-24 10:00"},
+                    {"tid": 2, "title": "广州风云[第17-18集].Show.S01.2026.2160p.HDR.DDP5.1-BlackTV 4.92GB", "date": "2026-12-24 09:00"},
+                    {"tid": 3, "title": "广州风云[第17-18集].Show.S01.2026.2160p.HDR.50fps.DDP5.1-BlackTV 4.29GB", "date": "2026-12-24 08:00"},
+                ],
+                "total": 3,
+                "page_count": 1,
+            }
+
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin._client = _Client()
+    plugin._logged_in = True
+    results = plugin.search_torrents(site={}, keyword="广州风云", mtype=MediaType.TV, page=0)
+    assert len(results) == 3
+    assert "HDR.50fps" in results[0].title
+    assert "HDR.DDP5.1-BlackTV 4.92GB" in results[1].title
+    assert "MiniTV 2.52GB" in results[2].title
+
+
 def test_search_lazy_url_cache_stats_and_log_redaction(monkeypatch):
     plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
     plugin._client = FakeBtClient()

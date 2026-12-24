@@ -203,7 +203,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -2684,6 +2684,37 @@ class PthdtvCloud(_PluginBase):
         """判断标题中是否包含清晰度/编码等质量信息。"""
         return bool(QUALITY_TEXT_RE.search(str(text or "")))
 
+    @staticmethod
+    def _quality_rank(title: Any, description: Any = "") -> int:
+        """按分辨率/HDR/帧率/片源/编码/音轨粗略打分，高画质结果优先返回。"""
+        text = f"{title or ''} {description or ''}".lower()
+        score = 0
+        if re.search(r"(2160p|4k|uhd)", text):
+            score += 100000
+        elif re.search(r"1080p", text):
+            score += 10000
+        elif re.search(r"720p", text):
+            score += 1000
+        if re.search(r"(hdr10\+?|hdr|dovi|dolby[ .]?vision|杜比视界)", text):
+            score += 5000
+        if re.search(r"(50fps|60fps)", text):
+            score += 1000
+        if re.search(r"remux", text):
+            score += 4000
+        elif re.search(r"blu-?ray", text):
+            score += 2000
+        elif re.search(r"web-?dl", text):
+            score += 1000
+        if re.search(r"(h\.?265|hevc|x265)", text):
+            score += 300
+        elif re.search(r"(h\.?264|x264)", text):
+            score += 100
+        if re.search(r"(ddp5\.?1|atmos|truehd|dts)", text):
+            score += 200
+        if re.search(r"10bit", text):
+            score += 200
+        return score
+
     def _do_search(self, keyword: str, mtype: Any, page_num: int) -> List[TorrentInfo]:
         """优先按帖子标题识别；标题信息不足时再进入帖子页/种子补充识别。"""
         client = self._get_client()
@@ -2786,6 +2817,14 @@ class PthdtvCloud(_PluginBase):
             torrents.append(torrent)
         self._last_error = ""
         self._last_search_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        torrents.sort(
+            key=lambda item: (
+                self._quality_rank(item.title, item.description or ""),
+                float(item.size or 0),
+                str(item.pubdate or ""),
+            ),
+            reverse=True,
+        )
         self._last_search_count = len(torrents)
         self._record_search(keyword, len(torrents))
         logger.info(
