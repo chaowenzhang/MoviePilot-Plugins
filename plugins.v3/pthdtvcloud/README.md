@@ -51,6 +51,8 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
 | `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器 | 空 |
 
+在 MoviePilot 整理完成（`TransferComplete` / `SubtitleTransferComplete`）后，插件会自动检查待整理目录：删除已不再包含视频/字幕的残留目录，以及根目录下广告图片、文本、旧 `torrent` 等非媒体文件；仍含视频或字幕的目录不会被误删。
+
 ## 删除策略语义
 
 插件既把 `delete_policy` 透传给 OpenList `POST /api/fs/add_offline_download`，也由插件自身按任务结果清理**本次唯一任务临时子目录**（绝不删除其他文件）：

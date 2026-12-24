@@ -71,6 +71,21 @@ FALLBACK_VIDEO_EXTS = {
     ".mp4", ".mkv", ".ts", ".iso", ".rmvb", ".avi", ".mov", ".mpeg", ".mpg",
     ".wmv", ".3gp", ".asf", ".m4v", ".flv", ".m2ts", ".strm", ".tp", ".f4v",
 }
+FALLBACK_SUBTITLE_EXTS = {
+    ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi",
+}
+_TRANSFER_EVENT_TYPES = [
+    getattr(EventType, name)
+    for name in ("TransferComplete", "SubtitleTransferComplete")
+    if hasattr(EventType, name)
+]
+
+
+def _register_transfer_events(func: Callable[..., Any]) -> Callable[..., Any]:
+    """在真实宿主注册整理完成事件；测试桩缺少事件类型时保留方法本身。"""
+    if not _TRANSFER_EVENT_TYPES:
+        return func
+    return eventmanager.register(_TRANSFER_EVENT_TYPES)(func)
 SIZE_TEXT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|G|M|K)(?![A-Za-z])", re.I)
 QUALITY_TEXT_RE = re.compile(
     r"(?:2160p|1080p|720p|480p|4k|uhd|hdr|dovi|remux|blu-?ray|web-?dl|webrip|h\.?26[45]|hevc|x26[45]|10bit|ddp|aac|atmos|杜比视界)",
@@ -188,7 +203,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -1576,6 +1591,15 @@ class PthdtvCloud(_PluginBase):
             top_names = list(poll_result.get("top_names") or [])
             try:
                 self._move_temp_contents(client, temp_dir, top_names)
+                # 顺带清理历史任务整理完成后可能遗留的广告/空目录/旧 torrent 文件；
+                # 当前刚移动的目录仍含视频，会被自动跳过。
+                try:
+                    self._cleanup_pending_leftovers(client)
+                except Exception as cleanup_exc:  # pragma: no cover - 清理不应阻断成功
+                    logger.warning(
+                        f"【{self.plugin_name}】清理待整理目录残留异常："
+                        f"{self._safe_error(getattr(cleanup_exc, 'message', None) or f'{type(cleanup_exc).__name__}: {cleanup_exc}')}"
+                    )
             except CloudMoveError as exc:
                 logger.warning(f"【{self.plugin_name}】移动到待整理目录失败：{self._safe_error(exc.args[0])}")
                 return fail(f"移动到待整理目录失败：{exc.args[0]}", retryable=False)
@@ -1905,6 +1929,100 @@ class PthdtvCloud(_PluginBase):
             sleep_time = min(poll_seconds, remaining)
             if sleep_time > 0:
                 self._sleep(sleep_time)
+
+    def _is_kept_pending_media(self, name: str) -> bool:
+        """判断待整理目录里的文件是否是需要保留的媒体或字幕。"""
+        suffix = posixpath.splitext(posixpath.basename(str(name or "")))[1].lower()
+        return suffix in self._video_extensions() or suffix in FALLBACK_SUBTITLE_EXTS
+
+    def _cleanup_pending_leftovers(self, client: Any) -> List[str]:
+        """删除待整理目录中已无媒体/字幕的残留目录，以及根目录的广告等无用文件。"""
+        pending_dir = self._cloud_pending_dir
+        if not pending_dir:
+            return []
+        try:
+            items = client.fs_list(pending_dir, refresh=True, missing_ok=True) or []
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】读取待整理目录失败，跳过残留清理："
+                f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+            )
+            return []
+        removed: List[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name or "/" in name or "\\" in name or name in (".", "..") or name.startswith("."):
+                continue
+            item_path = posixpath.join(pending_dir, name)
+            try:
+                if self._is_dir_item(item):
+                    files = self._walk_files(client, item_path, "", 0)
+                    if any(self._is_kept_pending_media(file_name) for file_name in files):
+                        continue
+                elif self._is_kept_pending_media(name):
+                    continue
+                client.remove(pending_dir, [name])
+                removed.append(name)
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】清理待整理目录残留失败：{item_path}，"
+                    f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+                )
+        if removed:
+            logger.info(
+                f"【{self.plugin_name}】已清理待整理目录残留："
+                + "、".join(removed[:10])
+            )
+        return removed
+
+    @staticmethod
+    def _extract_transfer_source_path(event: Event) -> str:
+        """从整理完成事件中读取源文件路径。"""
+        data = getattr(event, "event_data", None)
+        if data is None:
+            return ""
+
+        def get_value(obj: Any, key: str) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key)
+            return getattr(obj, key, None)
+
+        for container in (data, get_value(data, "transferinfo")):
+            if container is None:
+                continue
+            item = get_value(container, "fileitem")
+            if item is None:
+                continue
+            path = get_value(item, "path")
+            if path:
+                return str(path)
+        return ""
+
+    @_register_transfer_events
+    def transfer_completed(self, event: Event) -> None:
+        """MP 整理完成后，自动清理待整理目录中不再含媒体/字幕的残留项。"""
+        if not self._enabled or not self._cloud_pending_dir:
+            return
+        try:
+            source_path = self._extract_transfer_source_path(event)
+            if not source_path or not _path_is_within(source_path, self._cloud_pending_dir):
+                return
+            storage = self._resolve_openlist_storage()
+            client = self._create_openlist_client(storage)
+            try:
+                self._cleanup_pending_leftovers(client)
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】整理后清理待整理目录残留异常："
+                f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+            )
 
     def _cleanup_task_dir(self, client: Any, task_name: str, *, delete: bool, phase: str) -> None:
         """按删除策略清理本次唯一临时子目录；清理异常只记录不阻断回退。"""

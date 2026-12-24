@@ -815,6 +815,47 @@ def test_torrent_only_landing_degrades_to_next_candidate(monkeypatch):
     assert len(client.move_calls) == 1
 
 
+def test_transfer_complete_cleans_pending_leftovers(monkeypatch):
+    """整理完成后清理待整理目录残留：无媒体的目录和根目录无用文件自动删除。"""
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/pending": [
+            {"name": "Done", "is_dir": True, "size": 0},
+            {"name": "InProgress", "is_dir": True, "size": 0},
+            {"name": "torrent", "is_dir": False, "size": 512},
+            {"name": "keep.srt", "is_dir": False, "size": 100},
+        ],
+        "/cloud/pending/Done": [
+            {"name": "ad.png", "is_dir": False, "size": 50},
+            {"name": "readme.txt", "is_dir": False, "size": 10},
+        ],
+        "/cloud/pending/InProgress": [
+            {"name": "ad.png", "is_dir": False, "size": 50},
+            {"name": "InProgress.S01E01.mkv", "is_dir": False, "size": 1024},
+        ],
+    }
+    plugin = _make_plugin(monkeypatch, fake_client=client)
+    from app.sdk.events import Event
+
+    plugin.transfer_completed(Event(event_data={
+        "fileitem": {"path": "/cloud/pending/Done/Done.S01E01.mkv"},
+    }))
+    assert {"dir": "/cloud/pending", "names": ["Done"]} in client.remove_calls
+    assert {"dir": "/cloud/pending", "names": ["torrent"]} in client.remove_calls
+    remaining = {item["name"] for item in client.files["/cloud/pending"]}
+    assert remaining == {"InProgress", "keep.srt"}
+    assert client.closed is True
+
+    # 待整理目录之外的整理事件不触发清理
+    other_client = FakeOpenListClient()
+    other_client.files = {"/other": [{"name": "torrent", "is_dir": False, "size": 1}]}
+    plugin2 = _make_plugin(monkeypatch, fake_client=other_client)
+    plugin2.transfer_completed(Event(event_data={
+        "fileitem": {"path": "/other/Done/Done.S01E01.mkv"},
+    }))
+    assert other_client.remove_calls == []
+
+
 def test_polling_failure_timeout_partial_and_query_exception(monkeypatch):
     content = _torrent_bytes(size=1024)
     # 失败任务立即失败并取消/清理
