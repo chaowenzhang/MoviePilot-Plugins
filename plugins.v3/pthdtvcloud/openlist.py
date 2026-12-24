@@ -9,7 +9,9 @@ OpenList v4.2.10 兼容 API 客户端。
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 import httpx2 as httpx
 
@@ -182,6 +184,79 @@ class OpenListClient:
             return str(getattr(resp, "text", "") or "")
         except Exception:
             return ""
+
+    def _file_chunks(self, path: Path) -> Iterator[bytes]:
+        """流式读取本地文件，避免大文件上传占用内存。"""
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    return
+                yield chunk
+
+    def upload_file(
+        self,
+        local_path: Any,
+        remote_path: str,
+        *,
+        timeout: float = 6000.0,
+    ) -> Any:
+        """流式上传本地文件到 OpenList 指定远端完整路径。"""
+        path = Path(local_path)
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            raise OpenListError(f"本地文件不存在或无法读取：{path.name}") from exc
+        if not path.is_file() or stat.st_size < 0:
+            raise OpenListError(f"本地文件不存在或无法读取：{path.name}")
+        target = "/" + str(remote_path or "").lstrip("/")
+        if target == "/":
+            raise OpenListError("OpenList 上传目标路径为空")
+        self.authenticate()
+        headers = self._headers(include_auth=True)
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Length"] = str(stat.st_size)
+        headers["Last-Modified"] = str(int(stat.st_mtime * 1000))
+        headers["File-Path"] = quote(target)
+        headers["As-Task"] = "false"
+        retried = False
+        while True:
+            try:
+                resp = self._http.request(
+                    "PUT",
+                    self._url("/api/fs/put"),
+                    headers=headers,
+                    content=self._file_chunks(path),
+                    timeout=max(float(timeout), self.timeout),
+                )
+            except OpenListError:
+                raise
+            except Exception as exc:
+                raise OpenListError(
+                    f"上传文件到 OpenList 失败，请检查所选存储实例的地址与网络（{type(exc).__name__}）"
+                ) from exc
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (401, 403) and not retried and self._token_from_config and self.username and self.password:
+                self.token = ""
+                self._token_from_config = False
+                self.authenticate()
+                headers["Authorization"] = self.token
+                retried = True
+                continue
+            if status in (401, 403):
+                raise OpenListError("OpenList 认证失败，请检查所选存储实例的 token 或账号密码")
+            if status >= 500:
+                message = self._response_message(resp) or f"HTTP {status}"
+                raise OpenListError(f"OpenList 服务异常（HTTP {status}）：{self._redact(message)}")
+            if status >= 400:
+                message = self._response_message(resp) or f"HTTP {status}"
+                raise OpenListError(f"OpenList 上传失败（HTTP {status}）：{self._redact(message)}")
+            payload = self._response_json(resp)
+            code = payload.get("code", 200)
+            if code in (200, "200", None):
+                return payload.get("data")
+            message = payload.get("message") or payload.get("msg") or payload.get("error") or ""
+            raise OpenListError(f"OpenList 上传失败：{self._redact(message) or f'code={code}'}")
 
     def login(self) -> str:
         """使用账号密码换取 OpenList 临时 token；仅保存在当前客户端内存。"""

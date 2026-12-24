@@ -14,9 +14,11 @@ import asyncio
 import hashlib
 import hmac
 import inspect
+import os
 import posixpath
 import re
 import secrets
+import shutil
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -56,6 +58,23 @@ DEFAULT_DELETE_POLICY = "delete_on_upload_succeed"
 DEFAULT_OFFLINE_TOOL = "GuangYaPan"
 DEFAULT_CLOUD_TIMEOUT = 30.0
 DEFAULT_CLOUD_POLL = 5.0
+FALLBACK_POLL_SECONDS = 30
+FALLBACK_TASK_TIMEOUT_SECONDS = 24 * 3600
+FALLBACK_MAX_UPLOAD_ATTEMPTS = 3
+FALLBACK_COMPLETE_CHECK_LIMIT = 3
+FALLBACK_STALL_CHECK_LIMIT = 3
+FALLBACK_TASK_RETENTION_SECONDS = 7 * 86400
+FALLBACK_MAX_TASKS = 100
+FALLBACK_MAX_RECENT = 20
+FALLBACK_STATUS_LABELS = {
+    "pending": "等待 qB 下载",
+    "uploading": "上传待整理目录中",
+    "cleanup_pending": "等待清理 qB 任务",
+    "done": "已上传并清理",
+    "failed": "失败",
+}
+_FALLBACK_STORE_LOCK = threading.RLock()
+_FALLBACK_RUN_LOCK = threading.Lock()
 URL_CACHE_TTL = 3600
 MAX_URL_CACHE = 500
 TASK_NAME_RE = re.compile(r"^pthdtv-[0-9]+-[0-9a-f]{8}$")
@@ -200,10 +219,11 @@ class PthdtvCloud(_PluginBase):
     plugin_name = OWN_LABEL
     plugin_desc = (
         "高清剧集网搜索来源，优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，"
-        "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
+        "完成后移动到待整理目录；失败或超时可回退 qB 下载到专用目录，完成后自动上传待整理目录并清理 qB 任务；"
+        "仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.6"
+    plugin_version = "1.1.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -234,6 +254,7 @@ class PthdtvCloud(_PluginBase):
         self._cloud_timeout_seconds = DEFAULT_CLOUD_TIMEOUT
         self._cloud_poll_seconds = DEFAULT_CLOUD_POLL
         self._fallback_downloader = ""
+        self._qb_download_dir = ""
 
         self._client: Optional[BtSiteClient] = None
         self._client_lock = threading.RLock()
@@ -288,6 +309,7 @@ class PthdtvCloud(_PluginBase):
             config.get("cloud_poll_seconds"), 0.0, 300.0, DEFAULT_CLOUD_POLL
         )
         self._fallback_downloader = str(config.get("fallback_downloader") or "").strip()
+        self._qb_download_dir = _clean_config_path(config.get("qb_download_dir"))
         self._stats_lock = getattr(self, "_stats_lock", threading.RLock())
         self._stats = self._load_stats()
         self._reset_client()
@@ -309,7 +331,8 @@ class PthdtvCloud(_PluginBase):
                 f"高清剧集网（云盘版）插件已启用：账号{'已配置' if self._username and self._password else '未配置'}，"
                 f"OpenList 存储实例{'已选择' if self._openlist_storage else '未选择'}，"
                 f"离线工具 {self._offline_tool}，删除策略 {self._delete_policy}，"
-                f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}"
+                f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}，"
+                f"qB 下载目录 {self._qb_download_dir or '未配置'}"
             )
         else:
             logger.info("高清剧集网（云盘版）插件未启用")
@@ -351,6 +374,18 @@ class PthdtvCloud(_PluginBase):
                 "description": "URL 以 .torrent 结尾，便于 OpenList/光鸭识别为种子资源并解析为媒体文件。",
             },
         ]
+
+    def get_service(self) -> Optional[List[Dict[str, Any]]]:
+        """注册回退下载任务处理定时服务。"""
+        if not self._enabled or not self._fallback_downloader:
+            return []
+        return [{
+            "id": "PthdtvCloudFallback",
+            "name": "高清剧集网（云盘版）回退下载处理",
+            "trigger": "interval",
+            "func": self._process_fallback_tasks,
+            "kwargs": {"seconds": FALLBACK_POLL_SECONDS},
+        }]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回配置页面和默认配置。"""
@@ -672,7 +707,23 @@ class PthdtvCloud(_PluginBase):
                                             "model": "fallback_downloader",
                                             "label": "回退下载器（可选）",
                                             "items": downloader_items,
-                                            "hint": "留空表示云收藏失败后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器并保留广告过滤与集数推导。",
+                                            "hint": "留空表示云收藏失败后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "qb_download_dir",
+                                            "label": "qB 下载目录（本地共享路径）",
+                                            "placeholder": "/strm/pthdtvcloud",
+                                            "hint": "使用回退下载器时填写 MoviePilot 与下载器容器都可见的同一路径；插件只监控该目录下自己创建的任务子目录，不要给此目录配置 MP 目录监控。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -691,6 +742,7 @@ class PthdtvCloud(_PluginBase):
                                                 "仅处理高清剧集网（本插件自己）的资源，PT 站点资源会交回 MoviePilot 原生下载流程。"
                                                 "OpenList 建议使用 v4.2.10+ 并配置好光鸭驱动与 GuangYaPan 离线下载工具；"
                                                 "若 OpenList 光鸭存储与临时目录同盘，会直落到目标目录，插件仍按删除策略清理本次唯一临时子目录。"
+                                                "配置回退下载器时还需填写 MP 与下载器共享的 qB 下载目录；回退任务上传成功后会清理 qB 任务与本地文件。"
                                             ),
                                         },
                                     }
@@ -721,6 +773,7 @@ class PthdtvCloud(_PluginBase):
             "cloud_timeout_seconds": 30,
             "cloud_poll_seconds": 5,
             "fallback_downloader": "",
+            "qb_download_dir": "",
         }
 
     @staticmethod
@@ -770,6 +823,7 @@ class PthdtvCloud(_PluginBase):
             f"OpenList 存储：{'已选择' if self._openlist_storage else '未选择'}；"
             f"离线工具：{self._offline_tool}；删除策略：{self._delete_policy}；"
             f"回退下载器：{self._fallback_downloader or '未配置'}；"
+            f"qB 下载目录：{self._qb_download_dir or '未配置'}；"
             f"最近搜索：{stats.get('last_search_at') or '暂无'}。"
         )
         components: List[dict] = [
@@ -1032,6 +1086,31 @@ class PthdtvCloud(_PluginBase):
                 "还没有云收藏记录。",
             )
         )
+        fallback_tasks = sorted(
+            self._load_fallback_tasks(),
+            key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0),
+            reverse=True,
+        )
+        fallback_rows = []
+        for item in fallback_tasks[:10]:
+            try:
+                stamp = datetime.fromtimestamp(float(item.get("updated_at") or item.get("created_at") or 0)).strftime("%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError, OSError):
+                stamp = ""
+            fallback_rows.append([
+                stamp,
+                str(item.get("title") or item.get("hash") or "-"),
+                FALLBACK_STATUS_LABELS.get(str(item.get("status") or ""), str(item.get("status") or "-")),
+                str(item.get("last_error") or ""),
+            ])
+        components.append(
+            self._table_card(
+                "最近回退下载任务",
+                ["时间", "剧名", "阶段", "说明"],
+                fallback_rows,
+                "还没有回退下载任务。",
+            )
+        )
         return components
 
     @staticmethod
@@ -1284,6 +1363,161 @@ class PthdtvCloud(_PluginBase):
             f"云收藏{'超时' if timed_out else '失败'}：{reason}；未配置回退下载器，已阻止自动落到默认下载器",
         )
 
+    def _validate_fallback_config(self) -> str:
+        """校验回退下载与上传所需配置；未配置回退时返回空字符串。"""
+        if not self._fallback_downloader:
+            return ""
+        qb_dir = str(self._qb_download_dir or "").strip()
+        if not qb_dir:
+            return "已配置回退下载器但未配置 qB 下载目录（qb_download_dir）"
+        if not qb_dir.startswith("/"):
+            return "qB 下载目录必须是绝对路径（以 / 开头）"
+        parts = [part for part in qb_dir.split("/") if part]
+        if any(part in (".", "..") for part in parts):
+            return "qB 下载目录不能包含 . 或 .. 路径段"
+        if posixpath.normpath(qb_dir) == "/":
+            return "qB 下载目录不能使用根目录 /"
+        pending = str(self._cloud_pending_dir or "").strip()
+        if not pending:
+            return "回退上传需要配置待整理目录（cloud_pending_dir）"
+        if not pending.startswith("/"):
+            return "待整理目录必须是 OpenList 绝对路径（以 / 开头）"
+        pending_parts = [part for part in pending.split("/") if part]
+        if any(part in (".", "..") for part in pending_parts):
+            return "待整理目录不能包含 . 或 .. 路径段"
+        if posixpath.normpath(pending) == "/":
+            return "待整理目录不能使用根目录 /"
+        temp = str(self._cloud_temp_dir or "").strip()
+        if not temp:
+            return "回退上传需要配置云添加临时目录（cloud_temp_dir）"
+        if not temp.startswith("/"):
+            return "云添加临时目录必须是 OpenList 绝对路径（以 / 开头）"
+        temp_parts = [part for part in temp.split("/") if part]
+        if any(part in (".", "..") for part in temp_parts):
+            return "云添加临时目录不能包含 . 或 .. 路径段"
+        if posixpath.normpath(temp) == "/":
+            return "云添加临时目录不能使用根目录 /"
+        if _path_is_nested_or_same(temp, pending):
+            return "云添加临时目录与待整理目录不能相同或互相嵌套"
+        return ""
+
+    def _ensure_fallback_task_dir(self, task_name: str) -> Path:
+        """确保 qB 专用下载根目录和本次唯一任务子目录存在且可写。"""
+        if not self._is_safe_task_name(task_name):
+            raise CloudConfigError(f"回退任务子目录名不安全：{task_name}")
+        base = Path(self._qb_download_dir)
+        existed = base.exists()
+        base.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            try:
+                base.chmod(0o777)
+            except OSError:
+                pass
+        task_dir = base / task_name
+        task_dir.mkdir(parents=False, exist_ok=False)
+        try:
+            task_dir.chmod(0o777)
+        except OSError:
+            pass
+        return task_dir
+
+    def _remove_local_task_dir(self, task_dir: Any) -> None:
+        """安全删除 qB 专用下载根目录下的本次任务子目录。"""
+        base = Path(str(self._qb_download_dir or "")).resolve()
+        target = Path(str(task_dir or "")).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError as exc:
+            raise RuntimeError("回退任务目录不在 qB 下载目录下，拒绝删除") from exc
+        if target == base or not self._is_safe_task_name(target.name):
+            raise RuntimeError("回退任务目录名不安全，拒绝删除")
+        if target.is_symlink():
+            raise RuntimeError("回退任务目录是符号链接，拒绝删除")
+        if target.exists():
+            shutil.rmtree(target)
+
+    def _remove_empty_task_dir(self, task_dir: Any) -> None:
+        """提交失败后仅移除空的本次任务目录，避免误删任何用户文件。"""
+        try:
+            base = Path(str(self._qb_download_dir or "")).resolve()
+            target = Path(str(task_dir or "")).resolve()
+            target.relative_to(base)
+            if target != base and self._is_safe_task_name(target.name) and target.is_dir():
+                if not any(target.iterdir()):
+                    target.rmdir()
+        except Exception as exc:
+            logger.debug(f"【{self.plugin_name}】清理空回退任务目录失败：{type(exc).__name__}: {exc}")
+
+    def _load_fallback_tasks(self) -> List[Dict[str, Any]]:
+        """读取插件持久化的回退任务列表。"""
+        with _FALLBACK_STORE_LOCK:
+            try:
+                saved = self.get_data("fallback_tasks")
+            except Exception:
+                saved = None
+        if not isinstance(saved, list):
+            return []
+        return [
+            dict(item) for item in saved
+            if isinstance(item, dict) and str(item.get("hash") or "").strip()
+        ]
+
+    def _save_fallback_tasks(self, tasks: List[Dict[str, Any]]) -> None:
+        """保存回退任务并清理过期的已完成/失败记录。"""
+        now = time.time()
+        kept: List[Dict[str, Any]] = []
+        terminal_count = 0
+        ordered = sorted(
+            (dict(item) for item in tasks if isinstance(item, dict)),
+            key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0),
+            reverse=True,
+        )
+        for task in ordered:
+            status = str(task.get("status") or "")
+            created_at = float(task.get("created_at") or 0)
+            if status in ("done", "failed"):
+                if created_at and now - created_at > FALLBACK_TASK_RETENTION_SECONDS:
+                    continue
+                terminal_count += 1
+                if terminal_count > FALLBACK_MAX_TASKS:
+                    continue
+            kept.append(task)
+        with _FALLBACK_STORE_LOCK:
+            try:
+                self.save_data("fallback_tasks", kept)
+            except Exception as exc:
+                logger.debug(f"【{self.plugin_name}】保存回退任务失败：{type(exc).__name__}: {exc}")
+
+    def _upsert_fallback_task(self, record: Dict[str, Any]) -> None:
+        """新增或替换同 hash 的回退任务记录。"""
+        with _FALLBACK_STORE_LOCK:
+            tasks = self._load_fallback_tasks()
+            hash_value = str(record.get("hash") or "")
+            tasks = [item for item in tasks if str(item.get("hash") or "") != hash_value]
+            tasks.append(dict(record))
+            self._save_fallback_tasks(tasks)
+
+    def _update_fallback_task(self, hash_value: str, **fields: Any) -> None:
+        """按 hash 更新回退任务字段。"""
+        with _FALLBACK_STORE_LOCK:
+            tasks = self._load_fallback_tasks()
+            found = False
+            for task in tasks:
+                if str(task.get("hash") or "") == str(hash_value or ""):
+                    task.update(fields)
+                    task["updated_at"] = time.time()
+                    found = True
+                    break
+            if found:
+                self._save_fallback_tasks(tasks)
+
+    def _get_fallback_task(self, hash_value: str) -> Optional[Dict[str, Any]]:
+        """按 hash 读取最新回退任务记录。"""
+        for task in self._load_fallback_tasks():
+            if str(task.get("hash") or "") == str(hash_value or ""):
+                return task
+        return None
+
     def _run_fallback_download(
         self,
         *,
@@ -1302,15 +1536,28 @@ class PthdtvCloud(_PluginBase):
         cloud_reason: str,
         cloud_status: str,
     ) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
-        """使用配置的回退下载器执行原版本地下载逻辑（含广告过滤与集数推导）。"""
+        """使用配置的回退下载器下载到专用目录，由插件监控上传并清理。"""
         fallback_name = self._fallback_downloader
+        status_word = "超时" if cloud_status == "timeout" else "失败"
+        prefix = f"云收藏{status_word}：{cloud_reason}；"
+        config_error = self._validate_fallback_config()
+        if config_error:
+            self._record_fallback(title, config_error, ok=False)
+            logger.warning(f"【{self.plugin_name}】{config_error}")
+            return (None, None, None, prefix + f"{config_error}，已阻止回退默认下载器")
+        task_dir: Optional[Path] = None
         try:
             service, module = self._resolve_downloader_module(fallback_name)
             if not service or not module:
                 detail = f"回退下载器 {fallback_name} 不可用"
                 self._record_fallback(title, detail, ok=False)
                 logger.warning(f"【{self.plugin_name}】{detail}")
-                return (None, None, None, f"云收藏{'超时' if cloud_status == 'timeout' else '失败'}：{cloud_reason}；{detail}，已阻止回退默认下载器")
+                return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
+            if not callable(getattr(module, "list_torrents", None)) or not callable(getattr(module, "remove_torrents", None)):
+                detail = f"回退下载器 {fallback_name} 不支持回退任务监控或清理"
+                self._record_fallback(title, detail, ok=False)
+                logger.warning(f"【{self.plugin_name}】{detail}")
+                return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
             effective_episodes = episodes
             effective_selection = episode_selection
             if not effective_episodes:
@@ -1326,12 +1573,14 @@ class PthdtvCloud(_PluginBase):
                         detail = "无法从种子文件推导集数，未提交回退下载"
                         self._record_fallback(title, detail, ok=False)
                         logger.warning(f"【{self.plugin_name}】{detail}")
-                        return (None, None, None, f"云收藏{'超时' if cloud_status == 'timeout' else '失败'}：{cloud_reason}；{detail}，已阻止回退默认下载器")
+                        return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
                     effective_episodes = {1}
                 effective_selection = None
+            task_name = self._new_task_dir_name()
+            task_dir = self._ensure_fallback_task_dir(task_name)
             call_kwargs: Dict[str, Any] = {
                 "content": content,
-                "download_dir": download_dir,
+                "download_dir": task_dir,
                 "cookie": cookie or "",
                 "episodes": effective_episodes,
                 "category": category,
@@ -1352,26 +1601,533 @@ class PthdtvCloud(_PluginBase):
             result = module.download(**call_kwargs)
             if result:
                 _name, torrent_hash, _layout, message = result
-                ok = bool(torrent_hash)
-                detail = f"{fallback_name}：{self._safe_error(message)}"
-                self._record_fallback(title, detail, ok=ok)
                 if torrent_hash:
+                    now = time.time()
+                    record = {
+                        "hash": str(torrent_hash),
+                        "title": title,
+                        "downloader": fallback_name,
+                        "task_name": task_name,
+                        "task_dir": str(task_dir),
+                        "pending_dir": self._cloud_pending_dir,
+                        "status": "pending",
+                        "created_at": now,
+                        "updated_at": now,
+                        "last_error": "",
+                        "upload_attempts": 0,
+                        "complete_checks": 0,
+                        "stall_checks": 0,
+                        "last_progress": 0.0,
+                        "uploaded_files": [],
+                    }
+                    self._upsert_fallback_task(record)
+                    detail = f"{fallback_name}：{self._safe_error(message)}；下载目录 {task_dir}"
+                    self._record_fallback(title, detail, ok=True)
                     logger.info(
-                        f"【{self.plugin_name}】已通过回退下载器 {fallback_name} 提交下载：{torrent_hash[:12]}，"
-                        f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，{self._safe_error(message)}"
+                        f"【{self.plugin_name}】已通过回退下载器 {fallback_name} 提交下载：{str(torrent_hash)[:12]}，"
+                        f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，"
+                        f"下载目录 {task_dir}，{self._safe_error(message)}"
                     )
-                else:
-                    logger.warning(f"【{self.plugin_name}】回退下载器 {fallback_name} 未受理：{self._safe_error(message)}")
-                return result
-            detail = f"回退下载器 {fallback_name} 未返回受理结果"
+                    return (
+                        None,
+                        str(torrent_hash),
+                        None,
+                        prefix + f"已提交回退下载器 {fallback_name}，下载完成后自动上传待整理目录并清理下载器任务",
+                    )
+                self._remove_empty_task_dir(task_dir)
+                detail = f"{fallback_name} 未返回受理结果"
+                self._record_fallback(title, detail, ok=False)
+                logger.warning(f"【{self.plugin_name}】{detail}")
+                return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
+            self._remove_empty_task_dir(task_dir)
+            detail = f"{fallback_name} 未返回受理结果"
             self._record_fallback(title, detail, ok=False)
             logger.warning(f"【{self.plugin_name}】{detail}")
-            return (None, None, None, f"云收藏{'超时' if cloud_status == 'timeout' else '失败'}：{cloud_reason}；{detail}，已阻止回退默认下载器")
+            return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
         except Exception as exc:
+            if task_dir is not None:
+                self._remove_empty_task_dir(task_dir)
             error = self._safe_error(f"{type(exc).__name__}: {exc}")
-            self._record_fallback(title, f"{fallback_name} 异常：{error}", ok=False)
-            logger.warning(f"【{self.plugin_name}】回退下载异常：{error}")
-            return (None, None, None, f"云收藏{'超时' if cloud_status == 'timeout' else '失败'}：{cloud_reason}；回退下载异常：{error}")
+            detail = f"回退下载异常：{error}"
+            self._record_fallback(title, detail, ok=False)
+            logger.warning(f"【{self.plugin_name}】{detail}")
+            return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
+
+    # ------------------------------------------------------------------
+    # 回退 qB 任务监控、上传待整理目录与清理
+    # ------------------------------------------------------------------
+    def _process_fallback_tasks(self) -> None:
+        """定时检查回退 qB 任务，下载完成后上传 OpenList 并清理 qB。"""
+        if not self._enabled or not self._fallback_downloader:
+            return
+        if not _FALLBACK_RUN_LOCK.acquire(blocking=False):
+            return
+        try:
+            config_error = self._validate_fallback_config()
+            tasks = self._load_fallback_tasks()
+            active = [
+                task for task in tasks
+                if str(task.get("status") or "") in ("pending", "uploading", "cleanup_pending")
+            ]
+            if not active:
+                return
+            if config_error:
+                logger.warning(f"【{self.plugin_name}】回退任务处理暂停：{config_error}")
+                return
+            service, module = self._resolve_downloader_module(self._fallback_downloader)
+            if not module or not callable(getattr(module, "list_torrents", None)) or not callable(getattr(module, "remove_torrents", None)):
+                logger.warning(f"【{self.plugin_name}】回退下载器 {self._fallback_downloader} 不可用，跳过本轮回退任务处理")
+                return
+            torrents: Dict[str, Any] = {}
+            pending_hashes = [
+                str(task.get("hash") or "") for task in active
+                if str(task.get("status") or "") == "pending" and task.get("hash")
+            ]
+            if pending_hashes:
+                try:
+                    items = module.list_torrents(
+                        hashs=pending_hashes,
+                        downloader=self._fallback_downloader,
+                        include_all_tags=True,
+                    )
+                    if items is not None:
+                        for item in items:
+                            hash_key = str(getattr(item, "hash", "") or "").lower()
+                            if hash_key:
+                                torrents[hash_key] = item
+                except Exception as exc:
+                    logger.warning(
+                        f"【{self.plugin_name}】查询 qB 回退任务失败："
+                        f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+                    )
+            for task in active:
+                hash_value = str(task.get("hash") or "")
+                try:
+                    status = str(task.get("status") or "")
+                    if status == "cleanup_pending":
+                        self._finalize_fallback_cleanup(task, module)
+                    elif status == "uploading":
+                        self._retry_uploading_fallback_task(task, module)
+                    else:
+                        self._advance_fallback_task(task, module, torrents)
+                except Exception as exc:
+                    reason = self._safe_error(f"{type(exc).__name__}: {exc}")
+                    logger.warning(f"【{self.plugin_name}】回退任务处理异常：{task.get('title') or hash_value}，{reason}")
+                    self._update_fallback_task(hash_value, last_error=f"处理异常：{reason}")
+        finally:
+            _FALLBACK_RUN_LOCK.release()
+
+    def _fail_fallback_task(self, task: Dict[str, Any], reason: str, *, record_event: bool = True) -> None:
+        """标记回退任务失败并记录状态，不清理 qB 任务和本地文件。"""
+        hash_value = str(task.get("hash") or "")
+        title = str(task.get("title") or "")
+        message = self._safe_error(reason)
+        self._update_fallback_task(hash_value, status="failed", last_error=message)
+        if record_event:
+            self._record_fallback_event(title, "fallback_failed", message)
+        logger.warning(f"【{self.plugin_name}】回退任务失败：{title or hash_value[:12]}，{message}")
+
+    def _advance_fallback_task(self, task: Dict[str, Any], module: Any, torrents: Dict[str, Any]) -> None:
+        """根据 qB 任务状态推进单个回退任务。"""
+        now = time.time()
+        hash_value = str(task.get("hash") or "")
+        torrent = torrents.get(hash_value.lower())
+        if torrent is None:
+            created_at = float(task.get("created_at") or 0)
+            if now - created_at < 120:
+                return
+            self._fail_fallback_task(task, "qB 任务不存在或已被删除")
+            return
+        state = str(getattr(torrent, "state", "") or "").strip().lower()
+        try:
+            progress = float(getattr(torrent, "progress", 0) or 0)
+        except (TypeError, ValueError):
+            progress = 0.0
+        if progress < 99.9:
+            if state == "completed":
+                last_progress = float(task.get("last_progress") or 0)
+                stall_checks = 0 if abs(progress - last_progress) > 0.01 else int(task.get("stall_checks") or 0) + 1
+                if stall_checks >= FALLBACK_STALL_CHECK_LIMIT:
+                    self._fail_fallback_task(task, f"qB 任务未完成（进度 {progress:.1f}%，状态 {state}）")
+                    return
+                self._update_fallback_task(
+                    hash_value,
+                    stall_checks=stall_checks,
+                    last_progress=progress,
+                    complete_checks=0,
+                    last_error=f"qB 任务进度异常：{progress:.1f}%（{state}），等待下一次检查",
+                )
+                return
+            if now - float(task.get("created_at") or now) > FALLBACK_TASK_TIMEOUT_SECONDS:
+                self._fail_fallback_task(task, "qB 下载超时（超过 24 小时未完成）")
+                return
+            self._update_fallback_task(
+                hash_value,
+                stall_checks=0,
+                last_progress=progress,
+                last_error=f"qB 下载中（进度 {progress:.1f}%），等待完成",
+            )
+            return
+        scan = self._scan_qb_task_files(task)
+        if scan.get("incomplete") or not scan.get("has_video"):
+            reason = "qB 目录仍存在未完成临时文件" if scan.get("incomplete") else "qB 任务已完成但未发现完整视频文件"
+            checks = int(task.get("complete_checks") or 0) + 1
+            if checks >= FALLBACK_COMPLETE_CHECK_LIMIT:
+                self._fail_fallback_task(task, reason)
+                return
+            self._update_fallback_task(
+                hash_value,
+                complete_checks=checks,
+                stall_checks=0,
+                last_progress=progress,
+                last_error=f"{reason}，等待文件落地（{checks}/{FALLBACK_COMPLETE_CHECK_LIMIT}）",
+            )
+            return
+        self._update_fallback_task(hash_value, complete_checks=0, stall_checks=0, last_progress=progress, last_error="")
+        latest = self._get_fallback_task(hash_value) or task
+        self._upload_fallback_task(latest, module, list(scan.get("files") or []))
+
+    def _retry_uploading_fallback_task(self, task: Dict[str, Any], module: Any) -> None:
+        """恢复上次上传中断的任务：本地文件完整则重新上传，否则回到下载检查阶段。"""
+        scan = self._scan_qb_task_files(task)
+        if scan.get("incomplete") or not scan.get("has_video"):
+            self._update_fallback_task(
+                str(task.get("hash") or ""),
+                status="pending",
+                complete_checks=0,
+                last_error="上次上传中断，等待重新检查下载文件",
+            )
+            return
+        self._upload_fallback_task(task, module, list(scan.get("files") or []))
+
+    def _scan_qb_task_files(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        """扫描本次 qB 任务目录，返回待上传的视频/字幕相对路径与完整性。"""
+        empty = {"files": [], "incomplete": False, "has_video": False}
+        task_dir = Path(str(task.get("task_dir") or ""))
+        try:
+            base = Path(str(self._qb_download_dir or "")).resolve()
+            target = task_dir.resolve()
+            target.relative_to(base)
+            if target == base or not self._is_safe_task_name(target.name) or not target.is_dir():
+                return empty
+        except Exception:
+            return empty
+        video_exts = self._video_extensions()
+        files: List[str] = []
+        incomplete = False
+        has_video = False
+        try:
+            candidates = sorted(target.rglob("*"))
+            for path in candidates:
+                if not path.is_file():
+                    continue
+                name = path.name
+                lower_name = name.lower()
+                if lower_name.endswith(".!qb") or lower_name.endswith(".tmp"):
+                    incomplete = True
+                    continue
+                if name.startswith("."):
+                    continue
+                suffix = path.suffix.lower()
+                if suffix not in video_exts and suffix not in FALLBACK_SUBTITLE_EXTS:
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if size <= 0:
+                    continue
+                rel = path.relative_to(target).as_posix()
+                files.append(rel)
+                if suffix in video_exts:
+                    has_video = True
+        except OSError as exc:
+            logger.warning(f"【{self.plugin_name}】扫描 qB 回退目录失败：{self._safe_error(str(exc))}")
+            return empty
+        return {"files": files, "incomplete": incomplete, "has_video": has_video}
+
+    def _upload_fallback_task(self, task: Dict[str, Any], module: Any, files: List[str]) -> None:
+        """把 qB 下载完成的视频/字幕先上传到临时目录，校验后整体移动到待整理目录。"""
+        hash_value = str(task.get("hash") or "")
+        title = str(task.get("title") or "")
+        task_name = str(task.get("task_name") or "")
+        pending_dir = str(task.get("pending_dir") or self._cloud_pending_dir or "").strip()
+        temp_dir = str(self._cloud_temp_dir or "").strip()
+        task_dir = Path(str(task.get("task_dir") or ""))
+        self._update_fallback_task(hash_value, status="uploading")
+        client: Optional[OpenListClient] = None
+        try:
+            if not self._is_safe_task_name(task_name):
+                raise RuntimeError("回退任务子目录名不安全")
+            if not files:
+                raise RuntimeError("没有可上传的视频/字幕文件")
+            storage = self._resolve_openlist_storage()
+            client = self._create_openlist_client(storage)
+            self._prepare_openlist_root(client, temp_dir, "云添加临时目录")
+            self._prepare_openlist_root(client, pending_dir, "待整理目录")
+            self._remove_remote_task_dir(client, temp_dir, task_name, strict=True)
+            self._remove_remote_task_dir(client, pending_dir, task_name, strict=True)
+            self._ensure_remote_dir(client, temp_dir, task_name)
+            staging_root = posixpath.join(temp_dir, task_name)
+            uploaded: List[str] = []
+            for rel in files:
+                local_file = task_dir / rel
+                if not local_file.is_file():
+                    raise RuntimeError(f"本地待上传文件不存在：{rel}")
+                remote_file = posixpath.join(staging_root, rel)
+                rel_parent = posixpath.dirname(rel)
+                if rel_parent and rel_parent != ".":
+                    self._ensure_remote_dir(client, staging_root, rel_parent)
+                client.upload_file(local_file, remote_file)
+                self._verify_remote_file(client, remote_file, local_file.stat().st_size)
+                uploaded.append(rel)
+            self._move_staging_task_to_pending(client, temp_dir, pending_dir, task_name)
+            remote_root = posixpath.join(pending_dir, task_name)
+            self._update_fallback_task(
+                hash_value,
+                status="cleanup_pending",
+                upload_attempts=0,
+                last_error="",
+                uploaded_files=uploaded,
+            )
+            self._record_fallback_event(
+                title,
+                "fallback_uploaded",
+                f"已上传 {len(uploaded)} 个文件到待整理目录：{remote_root}",
+            )
+            logger.info(
+                f"【{self.plugin_name}】回退上传成功：{title}，{len(uploaded)} 个文件已上传并移动到 {remote_root}，准备清理 qB 任务"
+            )
+            latest = self._get_fallback_task(hash_value) or dict(task, status="cleanup_pending")
+            self._finalize_fallback_cleanup(latest, module)
+        except Exception as exc:
+            reason = self._safe_error(getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
+            if client is not None:
+                self._remove_remote_task_dir(client, temp_dir, task_name, strict=False)
+                self._remove_remote_task_dir(client, pending_dir, task_name, strict=False)
+            attempts = int(task.get("upload_attempts") or 0) + 1
+            if attempts >= FALLBACK_MAX_UPLOAD_ATTEMPTS:
+                self._fail_fallback_task(task, f"上传待整理目录失败（已重试 {attempts} 次）：{reason}")
+            else:
+                self._update_fallback_task(
+                    hash_value,
+                    status="pending",
+                    upload_attempts=attempts,
+                    complete_checks=0,
+                    stall_checks=0,
+                    last_error=f"上传待整理目录失败（第 {attempts} 次）：{reason}",
+                )
+                logger.warning(
+                    f"【{self.plugin_name}】回退上传失败（第 {attempts} 次，稍后重试）：{title}，{reason}"
+                )
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def _finalize_fallback_cleanup(self, task: Dict[str, Any], module: Any) -> None:
+        """上传成功后删除 qB 任务与本地下载文件，清理失败则保留待下次重试。"""
+        hash_value = str(task.get("hash") or "")
+        title = str(task.get("title") or "")
+        downloader = str(task.get("downloader") or self._fallback_downloader or "")
+        removed = False
+        last_error = ""
+        try:
+            result = module.remove_torrents(hash_value, delete_file=True, downloader=downloader)
+            if bool(result):
+                removed = True
+            else:
+                try:
+                    remaining = module.list_torrents(
+                        hashs=[hash_value], downloader=downloader, include_all_tags=True
+                    )
+                    if remaining is not None and len(remaining) == 0:
+                        removed = True
+                    else:
+                        last_error = f"删除 qB 任务未受理（返回 {result!r}）"
+                except Exception as list_exc:
+                    last_error = f"删除 qB 任务失败且无法确认结果：{self._safe_error(str(list_exc))}"
+        except Exception as exc:
+            last_error = f"删除 qB 任务异常：{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+        if not removed:
+            if not last_error:
+                last_error = "删除 qB 任务失败"
+            self._update_fallback_task(hash_value, status="cleanup_pending", last_error=last_error)
+            self._record_fallback_event(title, "fallback_cleanup_failed", last_error)
+            logger.warning(f"【{self.plugin_name}】清理 qB 任务失败，保留待重试：{title}，{last_error}")
+            return
+        try:
+            self._remove_local_task_dir(task.get("task_dir"))
+        except Exception as exc:
+            reason = self._safe_error(f"{type(exc).__name__}: {exc}")
+            self._update_fallback_task(
+                hash_value,
+                status="cleanup_pending",
+                last_error=f"qB 任务已删除，但清理本地任务目录失败：{reason}",
+            )
+            logger.warning(f"【{self.plugin_name}】清理本地回退任务目录失败，保留待重试：{reason}")
+            return
+        self._update_fallback_task(hash_value, status="done", last_error="")
+        self._record_fallback_event(title, "fallback_cleaned", "已上传待整理目录并清理 qB 任务与本地下载文件")
+        logger.info(f"【{self.plugin_name}】回退任务已完成：{title}，已清理 qB 任务与本地下载文件")
+
+    def _prepare_openlist_root(self, client: Any, path: str, label: str) -> None:
+        """确保 OpenList 根目录存在。"""
+        if not path or not path.startswith("/") or posixpath.normpath(path) == "/":
+            raise RuntimeError(f"{label}配置无效")
+        items = client.fs_list(path, refresh=True, missing_ok=True)
+        if items is None:
+            try:
+                client.mkdir(path)
+            except Exception:
+                pass
+            items = client.fs_list(path, refresh=True, missing_ok=True)
+            if items is None:
+                raise RuntimeError(f"无法创建{label}：{path}")
+
+    def _move_staging_task_to_pending(self, client: Any, temp_dir: str, pending_dir: str, task_name: str) -> None:
+        """将临时目录中已完成上传的任务文件夹整体移动到待整理目录，避免半成品被监控提前整理。"""
+        if not self._is_safe_task_name(task_name):
+            raise RuntimeError("回退任务子目录名不安全")
+        target = posixpath.join(pending_dir, task_name)
+        if not _path_is_within(target, pending_dir):
+            raise RuntimeError("待整理目录目标路径不安全")
+        try:
+            client.move(temp_dir, pending_dir, [task_name])
+        except Exception as exc:
+            reason = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
+            raise RuntimeError(f"移动回退任务到待整理目录失败：{self._safe_error(reason)}") from exc
+        last_reason = "移动结果尚未在待整理目录可见"
+        for attempt in range(5):
+            try:
+                dst_items = client.fs_list(pending_dir, refresh=True, missing_ok=True) or []
+                src_items = client.fs_list(temp_dir, refresh=True, missing_ok=True) or []
+            except Exception as exc:
+                last_reason = self._safe_error(getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
+                dst_items = []
+                src_items = []
+            else:
+                dst_names = {
+                    str(item.get("name") or "").strip()
+                    for item in dst_items
+                    if isinstance(item, dict) and str(item.get("name") or "").strip()
+                }
+                src_names = {
+                    str(item.get("name") or "").strip()
+                    for item in src_items
+                    if isinstance(item, dict) and str(item.get("name") or "").strip()
+                }
+                if task_name in dst_names and task_name not in src_names:
+                    return
+                last_reason = "待整理目录尚未出现回退任务文件夹或临时目录尚未清空"
+            if attempt < 4:
+                self._sleep(1.0)
+        raise RuntimeError(f"移动回退任务到待整理目录超时或未确认（{last_reason}）")
+
+    def _ensure_remote_dir(self, client: Any, base_dir: str, rel_dir: str) -> None:
+        """在 OpenList 中逐级创建目录（相对 base_dir）。"""
+        if not rel_dir or rel_dir == ".":
+            return
+        parts = [part for part in str(rel_dir).split("/") if part and part not in (".", "..")]
+        if not parts:
+            return
+        current = base_dir.rstrip("/")
+        for part in parts:
+            current = posixpath.join(current, part)
+            try:
+                client.mkdir(current)
+            except Exception as exc:
+                parent = posixpath.dirname(current)
+                try:
+                    items = client.fs_list(parent, refresh=True, missing_ok=True) or []
+                except Exception:
+                    items = []
+                exists = any(
+                    isinstance(item, dict)
+                    and str(item.get("name") or "") == part
+                    and self._is_dir_item(item)
+                    for item in items
+                )
+                if not exists:
+                    reason = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
+                    raise RuntimeError(f"创建 OpenList 目录失败：{current}（{self._safe_error(reason)}）") from exc
+
+    def _remove_remote_task_dir(self, client: Any, pending_dir: str, task_name: str, *, strict: bool) -> None:
+        """删除本次回退任务在待整理目录中的唯一临时目录。"""
+        if not self._is_safe_task_name(task_name) or not pending_dir:
+            return
+        target = posixpath.join(pending_dir, task_name)
+        if not _path_is_within(target, pending_dir):
+            return
+        exists = False
+        try:
+            items = client.fs_list(pending_dir, refresh=True, missing_ok=True) or []
+            exists = any(
+                isinstance(item, dict) and str(item.get("name") or "") == task_name
+                for item in items
+            )
+        except Exception:
+            exists = False
+        if not exists:
+            return
+        try:
+            client.remove(pending_dir, [task_name])
+        except Exception as exc:
+            reason = self._safe_error(getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
+            if strict:
+                raise RuntimeError(f"清理待整理目录旧任务文件夹失败：{task_name}（{reason}）") from exc
+            logger.warning(f"【{self.plugin_name}】清理待整理目录任务文件夹失败：{target}，{reason}")
+
+    def _verify_remote_file(self, client: Any, remote_path: str, expected_size: int) -> None:
+        """上传后核验 OpenList 端目标文件存在且大小一致。"""
+        parent = posixpath.dirname(remote_path)
+        name = posixpath.basename(remote_path)
+        last_reason = "远端文件尚未可见"
+        for attempt in range(6):
+            try:
+                items = client.fs_list(parent, refresh=True, missing_ok=True) or []
+            except Exception as exc:
+                items = []
+                last_reason = self._safe_error(getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
+            found = None
+            for item in items:
+                if isinstance(item, dict) and str(item.get("name") or "") == name:
+                    found = item
+                    break
+            if found is not None:
+                if self._is_dir_item(found):
+                    last_reason = "远端路径是目录"
+                else:
+                    remote_size = self._item_size(found)
+                    if remote_size == int(expected_size):
+                        return
+                    last_reason = f"远端文件大小不一致（期望 {expected_size}，实际 {remote_size}）"
+            if attempt < 5:
+                self._sleep(2.0)
+        raise RuntimeError(f"上传后校验失败：{remote_path}，{last_reason}")
+
+    def _record_fallback_event(self, title: str, status: str, detail: str) -> None:
+        """记录回退任务上传/清理结果并更新统计。"""
+        with self._stats_lock:
+            stats = self._stats
+            now = datetime.now()
+            if status == "fallback_uploaded":
+                stats["fallback_uploaded"] = int(stats.get("fallback_uploaded") or 0) + 1
+            elif status == "fallback_cleaned":
+                stats["fallback_cleaned"] = int(stats.get("fallback_cleaned") or 0) + 1
+            elif status in ("fallback_failed", "fallback_cleanup_failed"):
+                stats["fallback_errors"] = int(stats.get("fallback_errors") or 0) + 1
+            recent = stats.setdefault("recent_cloud", [])
+            recent.insert(0, {
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title,
+                "status": status,
+                "detail": self._safe_error(detail),
+            })
+            del recent[20:]
+            self._save_stats()
 
     def _is_own_download(self, cookie: Optional[str], content: Any) -> bool:
         """只认本插件搜索结果产生的下载，PT 或其它站点资源不接管。"""
@@ -2209,10 +2965,44 @@ class PthdtvCloud(_PluginBase):
                 message = f"OpenList 离线下载工具不可用：{self._offline_tool}（当前路径可用工具：{available}）"
                 logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
                 return schemas.Response(success=False, message=message)
+            fallback_message = ""
+            fallback_error = self._validate_fallback_config()
+            if fallback_error:
+                logger.warning(f"【{self.plugin_name}】连接测试失败：{fallback_error}")
+                return schemas.Response(success=False, message=f"配置校验失败：{fallback_error}")
+            if self._fallback_downloader:
+                try:
+                    base = Path(self._qb_download_dir)
+                    created = not base.exists()
+                    base.mkdir(parents=True, exist_ok=True)
+                    if created:
+                        try:
+                            base.chmod(0o777)
+                        except OSError:
+                            pass
+                    if not base.is_dir() or not os.access(base, os.R_OK | os.W_OK):
+                        message = f"qB 下载目录不存在或不可读写：{self._qb_download_dir}"
+                        logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
+                        return schemas.Response(success=False, message=message)
+                except OSError as exc:
+                    message = f"qB 下载目录不可用：{self._qb_download_dir}（{type(exc).__name__}）"
+                    logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
+                    return schemas.Response(success=False, message=message)
+                fb_service, fb_module = self._resolve_downloader_module(self._fallback_downloader)
+                if (
+                    not fb_service
+                    or not fb_module
+                    or not callable(getattr(fb_module, "list_torrents", None))
+                    or not callable(getattr(fb_module, "remove_torrents", None))
+                ):
+                    message = f"回退下载器 {self._fallback_downloader} 不可用或不支持回退任务监控/清理"
+                    logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
+                    return schemas.Response(success=False, message=message)
+                fallback_message = f"、回退下载器 {self._fallback_downloader} 可用、qB 下载目录 {self._qb_download_dir} 可读写"
             logger.info("高清剧集网（云盘版）连接测试成功")
             return schemas.Response(
                 success=True,
-                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法",
+                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}",
             )
         except OpenListError as exc:
             message = self._safe_error(exc.message)
@@ -2363,6 +3153,9 @@ class PthdtvCloud(_PluginBase):
             "cloud_timeout": 0,
             "cloud_failed": 0,
             "fallback_downloads": 0,
+            "fallback_uploaded": 0,
+            "fallback_cleaned": 0,
+            "fallback_errors": 0,
             "cleanup_deleted": 0,
             "cleanup_kept": 0,
             "cleanup_errors": 0,
@@ -2386,7 +3179,8 @@ class PthdtvCloud(_PluginBase):
                 elif key in (
                     "searches", "results", "downloads",
                     "cloud_attempts", "cloud_success", "cloud_timeout", "cloud_failed",
-                    "fallback_downloads", "cleanup_deleted", "cleanup_kept", "cleanup_errors",
+                    "fallback_downloads", "fallback_uploaded", "fallback_cleaned",
+                    "fallback_errors", "cleanup_deleted", "cleanup_kept", "cleanup_errors",
                 ):
                     stats[key] = _clamp_int(value, 0, 10 ** 9, 0)
                 elif key in ("last_search_at", "last_error"):

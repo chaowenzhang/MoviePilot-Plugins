@@ -119,16 +119,51 @@ class FakeDownloaderHelper:
 
 
 class FakeDownloaderModule:
-    def __init__(self, result=None, error=None):
+    def __init__(self, result=None, error=None, torrents=None, remove_result=True):
         self.result = result
         self.error = error
         self.calls = []
+        self.torrents = list(torrents or [])
+        self.remove_result = remove_result
+        self.list_error = None
+        self.remove_error = None
+        self.list_calls = []
+        self.remove_calls = []
 
     def download(self, **kwargs):
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
         return self.result
+
+    def list_torrents(self, **kwargs):
+        self.list_calls.append(kwargs)
+        if self.list_error is not None:
+            raise self.list_error
+        wanted = {
+            str(item).lower() for item in (kwargs.get("hashs") or [])
+            if str(item or "").strip()
+        }
+        return [
+            torrent for torrent in self.torrents
+            if not wanted or str(getattr(torrent, "hash", "") or "").lower() in wanted
+        ]
+
+    def remove_torrents(self, hashs, delete_file=True, downloader=None):
+        self.remove_calls.append({
+            "hashs": hashs,
+            "delete_file": delete_file,
+            "downloader": downloader,
+        })
+        if self.remove_error is not None:
+            raise self.remove_error
+        if self.remove_result:
+            removed = {hashs} if isinstance(hashs, str) else {str(item) for item in (hashs or [])}
+            self.torrents = [
+                torrent for torrent in self.torrents
+                if str(getattr(torrent, "hash", "") or "") not in removed
+            ]
+        return self.remove_result
 
 
 class FakeResponse:
@@ -149,7 +184,7 @@ class FakeHTTP:
         self.calls = []
         self.closed = False
 
-    def request(self, method, url, params=None, json=None, headers=None, timeout=None):
+    def request(self, method, url, params=None, json=None, headers=None, timeout=None, content=None):
         call = {
             "method": method,
             "url": url,
@@ -157,6 +192,7 @@ class FakeHTTP:
             "json": json,
             "headers": dict(headers or {}),
             "timeout": timeout,
+            "content": content,
         }
         self.calls.append(call)
         return self.handler(call)
@@ -188,6 +224,9 @@ class FakeOpenListClient:
         self.move_sync = True
         self.remove_calls = []
         self.remove_error = None
+        self.upload_calls = []
+        self.upload_error = None
+        self.upload_size_override = None
         self.offline_tools = ["GuangYaPan"]
         self.tools_error = None
         self.authenticated = False
@@ -275,6 +314,31 @@ class FakeOpenListClient:
         if self.mkdir_error is not None:
             raise self.mkdir_error
         self.files.setdefault(path, [])
+        parent = posixpath.dirname(str(path).rstrip("/"))
+        name = posixpath.basename(str(path).rstrip("/"))
+        if parent and parent != path and name:
+            parent_items = self.files.setdefault(parent, [])
+            if not any(isinstance(item, dict) and item.get("name") == name for item in parent_items):
+                parent_items.append({"name": name, "is_dir": True, "size": 0})
+        return True
+
+    def upload_file(self, local_path, remote_path, timeout=6000.0):
+        self.upload_calls.append({
+            "local_path": str(local_path),
+            "remote_path": str(remote_path),
+            "timeout": timeout,
+        })
+        if self.upload_error is not None:
+            raise self.upload_error
+        path = Path(local_path)
+        if not path.is_file():
+            raise OpenListError("local file missing")
+        parent = posixpath.dirname(str(remote_path))
+        name = posixpath.basename(str(remote_path))
+        size = path.stat().st_size if self.upload_size_override is None else self.upload_size_override
+        items = self.files.setdefault(parent, [])
+        items[:] = [item for item in items if not (isinstance(item, dict) and item.get("name") == name)]
+        items.append({"name": name, "is_dir": False, "size": int(size)})
         return True
 
     def fs_list(self, path, refresh=True, missing_ok=False):
@@ -340,6 +404,8 @@ def _new_plugin() -> PthdtvCloud:
     plugin._last_error = ""
     plugin._last_search_at = ""
     plugin._last_search_count = 0
+    plugin._qb_download_dir = ""
+    plugin._fallback_downloader = ""
     plugin._owned_cookies = set()
     plugin._owned_hashes = set()
     plugin._url_cache_lock = threading.RLock()
@@ -496,6 +562,7 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_timeout_seconds": 30,
         "cloud_poll_seconds": 5,
         "fallback_downloader": "",
+        "qb_download_dir": "",
     }
     # 只把 type=alist 的实例放入选项
     assert helper.get_storagies()[0].type == "alist"
@@ -516,6 +583,7 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_pending_dir": "/c/d",
         "offline_tool": "",
         "fallback_downloader": " qb ",
+        "qb_download_dir": "/strm/pthdtvcloud/",
         "openlist_storage": " alist-1 ",
     })
     assert plugin.get_state() is True
@@ -528,6 +596,7 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
     assert plugin._cloud_temp_dir == "/a/b"
     assert plugin._offline_tool == "GuangYaPan"
     assert plugin._fallback_downloader == "qb"
+    assert plugin._qb_download_dir == "/strm/pthdtvcloud"
     assert plugin._openlist_storage == "alist-1"
 
 
@@ -991,7 +1060,7 @@ def test_delete_policy_matrix_success_and_failure(monkeypatch, policy, outcome):
 # ---------------------------------------------------------------------------
 # 回退下载器与广告过滤
 # ---------------------------------------------------------------------------
-def test_fallback_selected_success_preserves_episodes_ad_filter_custom_words(monkeypatch):
+def test_fallback_selected_success_preserves_episodes_ad_filter_custom_words(monkeypatch, tmp_path):
     module = FakeDownloaderModule(result=("qb", "hash123", "Original", "下载任务已创建"))
     helper = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module)})
     monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper)
@@ -999,7 +1068,11 @@ def test_fallback_selected_success_preserves_episodes_ad_filter_custom_words(mon
     client.add_error = OpenListError("OpenList 离线工具不可用")
     plugin = _make_plugin(
         monkeypatch,
-        {"fallback_downloader": "qb", "delete_policy": "delete_on_upload_failed"},
+        {
+            "fallback_downloader": "qb",
+            "qb_download_dir": str(tmp_path / "pthdtvcloud"),
+            "delete_policy": "delete_on_upload_failed",
+        },
         fake_client=client,
     )
     content = _torrent_bytes(files=[
@@ -1020,7 +1093,9 @@ def test_fallback_selected_success_preserves_episodes_ad_filter_custom_words(mon
         confirmed_selection=None,
         user_specified=False,
     )
-    assert result == ("qb", "hash123", "Original", "下载任务已创建")
+    assert result and len(result) == 4
+    assert result[0] is None and result[1] == "hash123" and result[2] is None
+    assert "已提交回退下载器 qb" in result[3]
     assert len(module.calls) == 1
     call = module.calls[0]
     assert call["downloader"] == "qb"
@@ -1029,16 +1104,23 @@ def test_fallback_selected_success_preserves_episodes_ad_filter_custom_words(mon
     assert call["custom_words"].startswith("foo => bar\n")
     assert "高清剧集网 => S99E99" in call["custom_words"]
     assert "更多电视剧集 => S99E99" in call["custom_words"]
+    assert str(call["download_dir"]).startswith(str(tmp_path / "pthdtvcloud"))
+    assert call["download_dir"].name == call["download_dir"].name
+    assert call["download_dir"].is_dir()
     assert helper.service_calls == ["qb"]
     assert plugin._stats["cloud_failed"] == 1
     assert plugin._stats["fallback_downloads"] == 1
     assert plugin._stats["recent_cloud"][0]["status"] == "fallback"
     assert client.remove_calls  # delete_on_upload_failed 清理本次唯一临时子目录
+    tasks = plugin._load_fallback_tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["hash"] == "hash123" and tasks[0]["status"] == "pending"
+    assert tasks[0]["task_dir"] == str(call["download_dir"])
     # 回退成功后确保原插件广告识别规则未被破坏
     assert PthdtvCloud._augment_custom_words("").startswith("@global\n")
 
 
-def test_fallback_not_selected_blocks_default_and_fallback_failure_blocks_default(monkeypatch):
+def test_fallback_not_selected_blocks_default_and_fallback_failure_blocks_default(monkeypatch, tmp_path):
     content = _torrent_bytes(name="Movie.2024.1080p.mkv", size=1024)
     client = FakeOpenListClient()
     client.add_error = OpenListError("Cloud fail token=secret")
@@ -1049,13 +1131,32 @@ def test_fallback_not_selected_blocks_default_and_fallback_failure_blocks_defaul
     assert "secret" not in result[3]
     assert plugin._stats["fallback_downloads"] == 0
 
-    # 已选回退但回退模块未受理：返回非空四元组，阻止 MP 落到默认下载器
-    module = FakeDownloaderModule(result=None)
+    # 已选回退但未配置 qB 下载目录：阻止回退默认下载器，不提交下载器
+    module = FakeDownloaderModule(result=("qb", "hash-missing-dir", "Original", "ok"))
     helper = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module)})
     monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper)
-    plugin2 = _make_plugin(
+    plugin_missing = _make_plugin(
         monkeypatch,
         {"fallback_downloader": "qb"},
+        fake_client=FakeOpenListClient(),
+    )
+    plugin_missing._fake_openlist.add_error = OpenListError("cloud failed")
+    result_missing = plugin_missing.download(
+        content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin_missing)
+    )
+    assert result_missing and result_missing[1] is None
+    assert "qb_download_dir" in result_missing[3]
+    assert module.calls == []
+    assert plugin_missing._stats["fallback_downloads"] == 1
+    assert plugin_missing._stats["recent_cloud"][0]["status"] == "fallback_failed"
+
+    # 已选回退但回退模块未受理：返回失败四元组，阻止 MP 落到默认下载器，并清理空任务目录
+    module2 = FakeDownloaderModule(result=None)
+    helper2 = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module2)})
+    monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper2)
+    plugin2 = _make_plugin(
+        monkeypatch,
+        {"fallback_downloader": "qb", "qb_download_dir": str(tmp_path / "qb-fail")},
         fake_client=FakeOpenListClient(),
     )
     plugin2._fake_openlist.add_error = OpenListError("cloud failed")
@@ -1063,16 +1164,17 @@ def test_fallback_not_selected_blocks_default_and_fallback_failure_blocks_defaul
         content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin2)
     )
     assert result2 and len(result2) == 4 and result2[1] is None
-    assert len(module.calls) == 1
+    assert len(module2.calls) == 1
     assert plugin2._stats["fallback_downloads"] == 1
     assert plugin2._stats["recent_cloud"][0]["status"] == "fallback_failed"
+    assert list((tmp_path / "qb-fail").iterdir()) == []
 
     # 回退下载器不存在/异常也返回非空结果
     empty_helper = FakeDownloaderHelper(services={}, configs={})
     monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: empty_helper)
     plugin3 = _make_plugin(
         monkeypatch,
-        {"fallback_downloader": "missing"},
+        {"fallback_downloader": "missing", "qb_download_dir": str(tmp_path / "qb-missing")},
         fake_client=FakeOpenListClient(),
     )
     plugin3._fake_openlist.add_error = OpenListError("cloud failed")
@@ -1298,3 +1400,320 @@ def test_get_module_respects_enabled_state():
     plugin.init_plugin({"enabled": True})
     module = plugin.get_module()
     assert set(module) == {"search_torrents", "async_search_torrents", "download"}
+
+
+def _fallback_plugin(monkeypatch, tmp_path, *, module=None, client=None, config=None):
+    """构造一个云收藏必然失败、已配置 qB 回退的插件用于生命周期测试。"""
+    module = module or FakeDownloaderModule(result=("qb", "HashABC", "Original", "下载任务已创建"))
+    helper = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module)})
+    monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper)
+    client = client or FakeOpenListClient()
+    plugin = _make_plugin(
+        monkeypatch,
+        {
+            "fallback_downloader": "qb",
+            "qb_download_dir": str(tmp_path / "qb"),
+            "cloud_pending_dir": "/cloud/pending",
+            **(config or {}),
+        },
+        fake_client=client,
+    )
+    plugin._fake_openlist.add_error = OpenListError("cloud failed")
+    return plugin, module, client
+
+
+def _download_fallback(plugin, content=None):
+    content = content or _torrent_bytes(name="Show.S01E15.2026.1080p.mkv", size=1024)
+    return plugin.download(content=content, download_dir=Path("/downloads"), cookie=_own_cookie(plugin))
+
+
+def test_fallback_monitor_uploads_media_skips_ads_and_cleans_qb(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "下载任务已创建"),
+        torrents=[torrent],
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    result = _download_fallback(plugin)
+    assert result and result[0] is None and result[1] == "HashABC"
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    media = task_dir / "Show" / "Show.S01E15.2026.1080p.mkv"
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"v" * 2048)
+    subtitle = task_dir / "Show" / "Show.S01E15.ass"
+    subtitle.write_bytes(b"s" * 100)
+    ad = task_dir / "Show" / "ad.png"
+    ad.write_bytes(b"i" * 10)
+
+    plugin._process_fallback_tasks()
+
+    staging_root = f"/cloud/temp/{task['task_name']}"
+    remote_root = f"/cloud/pending/{task['task_name']}"
+    assert {call["remote_path"] for call in client.upload_calls} == {
+        f"{staging_root}/Show/Show.S01E15.2026.1080p.mkv",
+        f"{staging_root}/Show/Show.S01E15.ass",
+    }
+    assert all("ad.png" not in call["remote_path"] for call in client.upload_calls)
+    pending_files = client.files[f"{remote_root}/Show"]
+    assert {item["name"]: item["size"] for item in pending_files} == {
+        "Show.S01E15.2026.1080p.mkv": 2048,
+        "Show.S01E15.ass": 100,
+    }
+    assert any(
+        call["src_dir"] == "/cloud/temp" and call["dst_dir"] == "/cloud/pending"
+        and call["names"] == [task["task_name"]]
+        for call in client.move_calls
+    )
+    assert all(not key.startswith(staging_root) for key in client.files)
+    assert module.remove_calls == [{"hashs": "HashABC", "delete_file": True, "downloader": "qb"}]
+    assert not task_dir.exists()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "done" and latest["last_error"] == ""
+    assert plugin._stats["fallback_uploaded"] == 1
+    assert plugin._stats["fallback_cleaned"] == 1
+    # 已完成任务不会再次上传
+    plugin._process_fallback_tasks()
+    assert len(client.upload_calls) == 2
+
+
+def test_fallback_download_wait_and_completed_without_files_fails(monkeypatch, tmp_path):
+    downloading = SimpleNamespace(hash="HashABC", state="downloading", progress=45.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"), torrents=[downloading]
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    plugin._process_fallback_tasks()
+    task = plugin._load_fallback_tasks()[0]
+    assert task["status"] == "pending"
+    assert "qB 下载中" in task["last_error"]
+    assert client.upload_calls == []
+
+    # qB 报告完成但本地一直无视频文件，连续三次后标记失败且不清理任务
+    completed = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module.torrents = [completed]
+    plugin._process_fallback_tasks()
+    plugin._process_fallback_tasks()
+    task = plugin._load_fallback_tasks()[0]
+    assert task["status"] == "pending" and task["complete_checks"] == 2
+    plugin._process_fallback_tasks()
+    task = plugin._load_fallback_tasks()[0]
+    assert task["status"] == "failed"
+    assert "未发现完整视频文件" in task["last_error"]
+    assert module.remove_calls == []
+    assert plugin._stats["fallback_errors"] == 1
+
+
+def test_fallback_incomplete_temp_file_not_uploaded(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"), torrents=[torrent]
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    (task_dir / "Show.S01E15.mkv").write_bytes(b"v" * 2048)
+    (task_dir / "Show.S01E16.mkv.!qB").write_bytes(b"v" * 10)
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "pending"
+    assert "未完成临时文件" in latest["last_error"]
+    assert client.upload_calls == []
+
+
+def test_fallback_upload_failure_retries_then_succeeds(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"), torrents=[torrent]
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    media = task_dir / "Show.S01E15.mkv"
+    media.write_bytes(b"v" * 2048)
+    client.upload_error = OpenListError("upload boom token=secret")
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "pending"
+    assert latest["upload_attempts"] == 1
+    assert "upload boom" in latest["last_error"] and "secret" not in latest["last_error"]
+    assert media.exists()
+    assert module.remove_calls == []
+    # 上传失败时清理本次半成品待整理目录
+    assert all(
+        call.get("dir") != "/cloud/pending"
+        or task["task_name"] in call.get("names", [])
+        for call in client.remove_calls
+    )
+    client.upload_error = None
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "done"
+    assert len(client.upload_calls) == 2
+    assert not task_dir.exists()
+
+
+def test_fallback_upload_retry_limit_marks_failed(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"), torrents=[torrent]
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    (task_dir / "Show.S01E15.mkv").write_bytes(b"v" * 2048)
+    client.upload_error = OpenListError("persistent upload failure")
+    for _ in range(3):
+        plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "failed"
+    assert "已重试 3 次" in latest["last_error"]
+    assert module.remove_calls == []
+    assert (task_dir / "Show.S01E15.mkv").exists()
+
+
+def test_fallback_cleanup_failure_retries_without_reupload(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"),
+        torrents=[torrent],
+        remove_result=False,
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    (task_dir / "Show.S01E15.mkv").write_bytes(b"v" * 2048)
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "cleanup_pending"
+    assert len(client.upload_calls) == 1
+    assert module.remove_calls
+    assert task_dir.exists()
+    module.remove_result = True
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "done"
+    assert len(client.upload_calls) == 1
+    assert not task_dir.exists()
+
+
+def test_fallback_verify_size_mismatch_keeps_files_and_retries(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="HashABC", state="completed", progress=100.0)
+    module = FakeDownloaderModule(
+        result=("qb", "HashABC", "Original", "ok"), torrents=[torrent]
+    )
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    _download_fallback(plugin)
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    media = task_dir / "Show.S01E15.mkv"
+    media.write_bytes(b"v" * 2048)
+    client.upload_size_override = 1
+    plugin._process_fallback_tasks()
+    latest = plugin._load_fallback_tasks()[0]
+    assert latest["status"] == "pending"
+    assert "大小不一致" in latest["last_error"]
+    assert media.exists()
+    assert module.remove_calls == []
+
+
+def test_fallback_rejects_unsafe_local_task_dir_cleanup(monkeypatch, tmp_path):
+    plugin = _make_plugin(
+        monkeypatch,
+        {"fallback_downloader": "qb", "qb_download_dir": str(tmp_path / "qb")},
+        fake_client=FakeOpenListClient(),
+    )
+    outside = tmp_path / "outside" / "pthdtv-1-deadbeef"
+    outside.mkdir(parents=True)
+    with pytest.raises(RuntimeError):
+        plugin._remove_local_task_dir(outside)
+    assert outside.exists()
+
+
+def test_fallback_config_validation_get_service_and_test_connection(monkeypatch, tmp_path):
+    module = FakeDownloaderModule(result=("qb", "h", "Original", "ok"))
+    helper = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module)})
+    monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper)
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    assert plugin._validate_fallback_config() == ""
+
+    plugin._fallback_downloader = "qb"
+    plugin._qb_download_dir = ""
+    assert "未配置 qB 下载目录" in plugin._validate_fallback_config()
+    plugin._qb_download_dir = "relative/dir"
+    assert "绝对路径" in plugin._validate_fallback_config()
+    plugin._qb_download_dir = "/"
+    assert "根目录" in plugin._validate_fallback_config()
+    plugin._qb_download_dir = "/strm/../qb"
+    assert ".." in plugin._validate_fallback_config()
+    plugin._qb_download_dir = str(tmp_path / "qb")
+    plugin._cloud_pending_dir = ""
+    assert "待整理目录" in plugin._validate_fallback_config()
+    plugin._cloud_pending_dir = "/cloud/pending"
+    assert plugin._validate_fallback_config() == ""
+    services = plugin.get_service()
+    assert services and services[0]["id"] == "PthdtvCloudFallback"
+    assert services[0]["trigger"] == "interval"
+    assert services[0]["kwargs"] == {"seconds": 30}
+
+    plugin2 = _make_plugin(
+        monkeypatch,
+        {
+            "fallback_downloader": "qb",
+            "qb_download_dir": str(tmp_path / "fallback-dir"),
+        },
+        fake_client=FakeOpenListClient(),
+    )
+    response = plugin2.test_connection()
+    assert response.success is True
+    assert "回退下载器 qb 可用" in response.message
+    assert (tmp_path / "fallback-dir").is_dir()
+
+    plugin3 = _make_plugin(
+        monkeypatch,
+        {"fallback_downloader": "qb", "qb_download_dir": str(tmp_path / "fb3")},
+        fake_client=FakeOpenListClient(),
+    )
+    empty_helper = FakeDownloaderHelper(services={}, configs={})
+    monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: empty_helper)
+    response3 = plugin3.test_connection()
+    assert response3.success is False
+    assert "回退下载器 qb 不可用" in response3.message
+
+    # 未启用回退时不注册定时服务
+    plugin4 = _make_plugin(monkeypatch, {"fallback_downloader": ""}, fake_client=FakeOpenListClient())
+    assert plugin4.get_service() == []
+
+
+def test_openlist_client_upload_file_streams_content_and_headers():
+    observed = {}
+
+    def handler(call):
+        assert call["method"] == "PUT"
+        assert urlparse(call["url"]).path == "/api/fs/put"
+        observed["headers"] = call["headers"]
+        observed["body"] = b"".join(call["content"])
+        return FakeResponse(200, {"code": 200, "data": None})
+
+    http = FakeHTTP(handler)
+    client = OpenListClient("http://openlist.example:5244", token="secret-token", http_client=http)
+    local = Path("/tmp/placeholder-not-read")
+    # 使用临时真实文件测试流式读取
+    import tempfile
+    with tempfile.TemporaryDirectory() as temp_dir:
+        path = Path(temp_dir) / "Show.S01E15.mkv"
+        path.write_bytes(b"video-bytes" * 100)
+        result = client.upload_file(path, "/云下载/pending/pthdtv-1-abcd1234/Show.S01E15.mkv")
+    assert result is None
+    assert observed["body"] == b"video-bytes" * 100
+    headers = observed["headers"]
+    assert headers["Authorization"] == "secret-token"
+    assert unquote(headers["File-Path"]) == "/云下载/pending/pthdtv-1-abcd1234/Show.S01E15.mkv"
+    assert headers["Content-Length"] == str(len(b"video-bytes" * 100))
+    assert headers["Content-Type"] == "application/octet-stream"
+    assert http.calls[0]["timeout"] >= 6000

@@ -51,7 +51,8 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `delete_policy` | 删除策略四选一，见下文 | `delete_on_upload_succeed` |
 | `cloud_timeout_seconds` | 云收藏轮询超时（秒），超时后取消任务并按失败清理 | `30` |
 | `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
-| `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器 | 空 |
+| `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务 | 空 |
+| `qb_download_dir` | 使用回退下载器时必填；MoviePilot 与下载器容器共享的本地下载目录（如 `/strm/pthdtvcloud`）。插件只监控该目录下自己创建的 `pthdtv-<timestamp>-<随机>` 任务子目录；不要给此目录配置 MoviePilot 目录监控 | 空 |
 
 在 MoviePilot 整理完成（`TransferComplete` / `SubtitleTransferComplete`）后，插件会自动检查待整理目录：删除已不再包含视频/字幕的残留目录，以及根目录下广告图片、文本、旧 `torrent` 等非媒体文件；仍含视频或字幕的目录不会被误删。
 
@@ -68,7 +69,24 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 
 - 失败/超时后无论删除与否，只要配置了 `fallback_downloader`，都会回退调用该下载器；清理报错只记录日志，不阻断回退。
 - 未配置 `fallback_downloader` 时，失败/超时后不会自动落到 MoviePilot 默认下载器。
-- 成功时返回不带种子 hash 的非空四元组，阻止 MoviePilot 继续调用默认下载器，也不会写出虚假的下载器任务下载历史。
+- 成功时返回带种子 info_hash 的非空四元组，阻止 MoviePilot 继续调用默认下载器。
+
+## 回退 qB 下载闭环
+
+配置 `fallback_downloader` 为 qB 实例并填写 `qb_download_dir` 后，云收藏失败/超时按以下闭环处理：
+
+1. 在 `qb_download_dir` 下创建本次唯一任务子目录 `pthdtv-<timestamp>-<随机>`，把该目录作为 qB 保存路径提交下载；继续沿用广告过滤、集数推导和 `custom_words` 规则；
+2. 插件通过 MoviePilot 定时服务每 30 秒只检查自己记录的回退任务，只认 `qb_download_dir` 中该任务子目录；
+3. qB 下载完成后校验本地视频/字幕文件，排除 `.!qB` 未完成临时文件与广告附件；
+4. 通过 OpenList `/api/fs/put` 流式上传到 `cloud_temp_dir` 下本次任务子目录，逐文件校验远端存在且大小一致；校验通过后整体移动到 `cloud_pending_dir`，避免半成品被目录监控提前整理；
+5. 上传成功后调用 qB 模块 `remove_torrents(delete_file=True)` 删除 qB 任务与本地下载文件；清理失败保留“等待清理 qB 任务”状态下次只重试清理，不重复上传；
+6. 待整理目录之后的 MoviePilot 监控整理、订阅刷新与整理后残留清理完全沿用云收藏流程。
+
+注意：
+
+- `qb_download_dir` 必须是 MoviePilot 与 qB 容器都能访问的同一物理目录（同一路径或各自挂载到同一物理路径；本插件按同一绝对路径传入 qB 并从本地读取上传）；
+- `cloud_temp_dir`、`cloud_pending_dir` 仍需配置合法且互不嵌套；
+- 上传失败会删除本次临时半成品并保留 qB 任务与本地文件重试，重试 3 次仍失败标记失败；qB 任务超时/异常只标记失败，不自动删除文件。
 
 ## GuangYaPan 同盘直落注意
 
@@ -94,7 +112,7 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 3. OpenList 可连接且鉴权成功；
 4. 指定路径下 `offline_tool` 可用。
 
-配置保存后也可通过插件数据页查看最近云收藏记录、超时/失败/回退下载计数与临时目录清理统计。
+配置保存后也可通过插件数据页查看最近云收藏记录、最近回退下载任务阶段、回退上传/清理计数与临时目录清理统计。
 
 ## 订阅状态与整理验证提示
 
@@ -115,7 +133,8 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 | 落地项名为 `torrent`/只有 `.torrent` 文件 | 光鸭把 HTTP 种子地址当普通文件下载了；v1.0.4 起云收藏优先提交 magnet 不再产生该文件，校验发现只落地种子时也会判失败并重试；请清理待整理目录里历史残留的 `torrent` 文件 |
 | 移动到待整理目录失败并提示同名项 | 待整理目录存在同名文件/目录，插件为防覆盖已终止；处理同名项后重试 |
 | 文件已在待整理目录但 MoviePilot 不整理 | 检查待整理目录是否在 MoviePilot 目录监控范围内、路径映射和权限 |
-| 超时/失败后希望本地下载 | 配置 `fallback_downloader`；插件会沿用原版广告附件过滤、集数推导与 `custom_words` 规则提交该下载器 |
+| 超时/失败后希望本地下载 | 配置 `fallback_downloader=qb` 与 `qb_download_dir`；插件会沿用原版广告附件过滤、集数推导与 `custom_words` 规则提交 qB，并在完成后上传待整理目录、清理 qB 任务与本地文件 |
+| 回退上传失败 | 查看插件日志与数据页回退任务说明；确认 `/api/fs/put` 可达、`cloud_temp_dir`/`cloud_pending_dir` 可写、待整理目录与 qB 下载目录未被同名项占用；上传失败保留 qB 文件重试 |
 
 ## 本地测试
 
