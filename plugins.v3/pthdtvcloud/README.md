@@ -101,8 +101,8 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 ## 高码率优先与洗版重复清理
 
 - 搜索返回的资源会按标题中的集数范围与种子体积计算单集平均体积，并添加 `PTHDTV_BITRATE_4/3/2/1/0` 标签（4 档最高）。可在 MoviePilot 自定义规则中添加匹配 `labels` 的规则（如 `BITRATE4` 匹配 `PTHDTV_BITRATE_4`），再在剧集画质规则组里按 `4K & HDR & BITRATE4 > 4K & HDR & BITRATE3 ...` 排列，避免低码率 50fps 覆盖高码率 HDR。
-- 整理完成后（`TransferComplete`）自动扫描对应季目录的新旧源 `.strm`，按 `SxxEyy` 分组比较云端文件体积：保留体积更大的版本，删除低码率云端文件与旧源 `.strm`，并将 `links` 下对应 `.strm` 修正为指向保留版本。仅处理电视剧媒体库，无法确认云端体积时跳过，不误删。
-- 可通过插件 API `POST /api/v1/plugin/PthdtvCloud/cleanup-duplicates` 手动清理指定季目录，JSON 支持 `{"path": "/media/strm/links/电视剧/.../Season 1"}` 或 `{"paths": [...]}`。清理开关 `cleanup_duplicates` 默认开启。
+- 整理完成后（`TransferComplete`）自动清理对应季目录：支持直接扫描 OpenList 云端季目录（如 `/光鸭/strm/电视/...`）按 `SxxEyy` 分组保留体积更大的版本并删除低码率云端文件；若运行环境存在本地 `links`/`source` 目录则同时删除旧源 `.strm` 并把 `links` 下对应 `.strm` 修正为指向保留版本。仅处理电视剧路径，读取不到云端列表时跳过，不误删。
+- 可通过插件 API `POST /api/v1/plugin/PthdtvCloud/cleanup-duplicates` 手动清理指定季目录，JSON 支持 `{"path": "/光鸭/strm/电视/国产剧/.../Season 1"}`（OpenList 路径，直接清理云端）或 `{"path": "/media/strm/links/电视剧/.../Season 1"}`（本地 links/source 联动），也支持 `{"paths": [...]}`。清理开关 `cleanup_duplicates` 默认开启。
 
 ## SmartStrm 整理后联动
 
