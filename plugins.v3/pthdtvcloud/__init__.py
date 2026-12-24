@@ -267,7 +267,7 @@ class PthdtvCloud(_PluginBase):
         "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -422,6 +422,14 @@ class PthdtvCloud(_PluginBase):
                 "auth": "bear",
                 "summary": "测试云盘版连接与配置",
                 "description": "校验 OpenList 可达、所选存储为 alist、离线工具可用与云盘路径合法，返回中文结果。",
+            },
+            {
+                "path": "/retry-fallback",
+                "endpoint": self.retry_failed_fallbacks,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试失败的 qB 回退上传任务",
+                "description": "把本地任务目录仍存在的失败回退任务重新置为待上传，由定时服务使用分块上传重试。",
             },
             {
                 "path": "/torrent",
@@ -3401,6 +3409,52 @@ class PthdtvCloud(_PluginBase):
                     client.close()
                 except Exception:
                     pass
+
+    def retry_failed_fallbacks(self) -> schemas.Response:
+        """将本地文件仍存在的失败回退任务重置为待处理，便于升级后重试。"""
+        if not self._enabled or not self._fallback_downloader:
+            return schemas.Response(success=False, message="插件未启用或未配置回退下载器")
+        tasks = self._load_fallback_tasks()
+        retried: List[str] = []
+        skipped = 0
+        with _FALLBACK_STORE_LOCK:
+            for task in tasks:
+                if str(task.get("status") or "") != "failed":
+                    continue
+                task_dir = Path(str(task.get("task_dir") or ""))
+                task_dir_exists = False
+                try:
+                    base = Path(str(self._qb_download_dir or "")).resolve()
+                    target = task_dir.resolve()
+                    target.relative_to(base)
+                    task_dir_exists = target.is_dir() and any(target.rglob("*"))
+                except Exception:
+                    task_dir_exists = False
+                if not task_dir_exists:
+                    skipped += 1
+                    continue
+                hash_value = str(task.get("hash") or "")
+                task.update({
+                    "status": "pending",
+                    "upload_attempts": 0,
+                    "complete_checks": 0,
+                    "stall_checks": 0,
+                    "last_error": "",
+                    "updated_at": time.time(),
+                })
+                retried.append(hash_value[:12])
+            if retried:
+                self._save_fallback_tasks(tasks)
+        if retried:
+            logger.info(f"【{self.plugin_name}】已重置失败回退任务待重试：{'、'.join(retried)}")
+            message = f"已重置 {len(retried)} 个失败回退任务，将由定时服务重新检查并上传"
+            if skipped:
+                message += f"；另有 {skipped} 个本地文件已不存在，未重置"
+            return schemas.Response(success=True, message=message)
+        message = "没有可重试的失败回退任务"
+        if skipped:
+            message += f"（{skipped} 个任务本地文件已不存在）"
+        return schemas.Response(success=False, message=message)
 
     # ------------------------------------------------------------------
     # 内部实现：站点搜索、取种、统计与日志

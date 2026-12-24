@@ -9,6 +9,7 @@ OpenList v4.2.10 兼容 API 客户端。
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import quote
@@ -17,6 +18,14 @@ import httpx2 as httpx
 
 DEFAULT_TIMEOUT = 20.0
 MAX_LIST_PAGE_SIZE = 500
+MULTIPART_THRESHOLD = 4 * 1024 * 1024
+MULTIPART_CHUNK_SIZE = 4 * 1024 * 1024
+MULTIPART_CHUNK_TIMEOUT = 120.0
+MULTIPART_COMPLETE_TIMEOUT = 60.0
+MULTIPART_POLL_INTERVAL = 2.0
+MULTIPART_POLL_MAX_SECONDS = 1800.0
+MULTIPART_CHUNK_RETRY_LIMIT = 5
+MULTIPART_FLOW_RETRY_LIMIT = 30
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 _SECRET_FIELD_RE = re.compile(
     r"(?i)\b(token|password|passwd|secret|authorization|api[-_]?key)\s*[:=]\s*[^\s,;]+"
@@ -194,6 +203,301 @@ class OpenListClient:
                     return
                 yield chunk
 
+    def _file_range_chunks(self, path: Path, offset: int, length: int) -> Iterator[bytes]:
+        """按字节范围流式读取本地文件分片。"""
+        with open(path, "rb") as handle:
+            handle.seek(int(offset))
+            remaining = int(length)
+            while remaining > 0:
+                chunk = handle.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+                yield chunk
+
+    def _upload_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        body_factory: Any = None,
+        params: Optional[dict] = None,
+        timeout: float = 120.0,
+    ) -> Any:
+        """发送上传相关请求，支持 token 失效后重登一次；流式 body 每次重试重新创建。"""
+        retried = False
+        while True:
+            self.authenticate()
+            req_headers = self._headers(include_auth=True)
+            req_headers.pop("Content-Type", None)
+            if headers:
+                req_headers.update(headers)
+            body = body_factory() if callable(body_factory) else body_factory
+            try:
+                resp = self._http.request(
+                    method,
+                    self._url(path),
+                    params=params,
+                    headers=req_headers,
+                    content=body,
+                    timeout=max(float(timeout), self.timeout),
+                )
+            except OpenListError:
+                raise
+            except Exception as exc:
+                raise OpenListError(
+                    f"上传文件到 OpenList 失败，请检查所选存储实例的地址与网络（{type(exc).__name__}）"
+                ) from exc
+            status = int(getattr(resp, "status_code", 0) or 0)
+            payload: Optional[Dict[str, Any]] = None
+            try:
+                candidate = resp.json()
+                if isinstance(candidate, dict):
+                    payload = candidate
+            except Exception:
+                payload = None
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if (
+                (status == 401 or code in (401, "401"))
+                and not retried
+                and self._token_from_config
+                and self.username
+                and self.password
+            ):
+                self.token = ""
+                self._token_from_config = False
+                self.authenticate()
+                retried = True
+                continue
+            return status, payload, resp
+
+    @staticmethod
+    def _upload_payload_message(payload: Optional[Dict[str, Any]], resp: Any) -> str:
+        """提取上传响应中的错误消息。"""
+        if isinstance(payload, dict):
+            return str(payload.get("message") or payload.get("msg") or payload.get("error") or "")
+        try:
+            return str(getattr(resp, "text", "") or "")
+        except Exception:
+            return ""
+
+    def _upload_error(self, action: str, status: int, payload: Optional[Dict[str, Any]], resp: Any) -> OpenListError:
+        """构造脱敏后的上传错误。"""
+        message = self._upload_payload_message(payload, resp)
+        if status >= 500:
+            return OpenListError(f"OpenList {action}失败（HTTP {status}）：{self._redact(message or f'HTTP {status}')}")
+        return OpenListError(f"OpenList {action}失败：{self._redact(message) or f'HTTP {status}'}")
+
+    def _upload_single_file(self, path: Path, target: str, stat: Any, *, timeout: float = 6000.0) -> Any:
+        """使用 /api/fs/put 单请求流式上传文件。"""
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(stat.st_size),
+            "Last-Modified": str(int(stat.st_mtime * 1000)),
+            "File-Path": quote(target),
+            "As-Task": "false",
+        }
+        status, payload, resp = self._upload_request(
+            "PUT",
+            "/api/fs/put",
+            headers=headers,
+            body_factory=lambda: self._file_chunks(path),
+            timeout=max(float(timeout), self.timeout),
+        )
+        if status in (401, 403):
+            raise OpenListError("OpenList 认证失败，请检查所选存储实例的 token 或账号密码")
+        if status >= 400:
+            raise self._upload_error("上传", status, payload, resp)
+        if not isinstance(payload, dict):
+            raise OpenListError("OpenList 上传失败：返回格式异常")
+        code = payload.get("code", 200)
+        if code in (200, "200", None):
+            return payload.get("data")
+        message = payload.get("message") or payload.get("msg") or payload.get("error") or ""
+        raise OpenListError(f"OpenList 上传失败：{self._redact(message) or f'code={code}'}")
+
+    def _abort_multipart(self, upload_id: str) -> None:
+        """尽力中止 multipart 上传会话，不覆盖原始错误。"""
+        if not upload_id:
+            return
+        try:
+            self._upload_request(
+                "POST",
+                "/api/fs/multipart/abort",
+                headers={"X-Upload-Id": upload_id, "Content-Type": "application/json"},
+                body_factory=lambda: b"",
+                timeout=self.timeout,
+            )
+        except Exception:
+            pass
+
+    def _upload_multipart(self, path: Path, target: str, stat: Any, *, timeout: float = 6000.0) -> Any:
+        """通过 OpenList multipart 接口分块上传大文件，规避反向代理单请求超时。"""
+        upload_id = ""
+        try:
+            status, payload, resp = self._upload_request(
+                "POST",
+                "/api/fs/multipart/init",
+                headers={
+                    "File-Path": quote(target),
+                    "X-File-Size": str(stat.st_size),
+                    "X-Chunk-Size": str(MULTIPART_CHUNK_SIZE),
+                    "Content-Type": "application/octet-stream",
+                    "Last-Modified": str(int(stat.st_mtime * 1000)),
+                },
+                body_factory=lambda: b"",
+                timeout=max(self.timeout, 30.0),
+            )
+            message = self._upload_payload_message(payload, resp).lower()
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if (
+                status in (404, 405, 501)
+                or (code in (403, "403") and "disabled" in message)
+                or (status == 403 and "disabled" in message)
+            ):
+                return self._upload_single_file(path, target, stat, timeout=timeout)
+            if status >= 400 or not isinstance(payload, dict) or code not in (200, "200", None):
+                if status >= 500:
+                    raise self._upload_error("分块上传初始化", status, payload, resp)
+                raise OpenListError(
+                    f"OpenList 分块上传不可用：{self._redact(self._upload_payload_message(payload, resp) or f'HTTP {status}')}"
+                )
+            snap = payload.get("data") or {}
+            if not isinstance(snap, dict):
+                raise OpenListError("OpenList 分块上传初始化失败：返回格式异常")
+            upload_id = str(snap.get("upload_id") or "").strip()
+            if not upload_id:
+                raise OpenListError("OpenList 分块上传初始化失败：未返回 upload_id")
+            chunk_size = int(snap.get("chunk_size") or MULTIPART_CHUNK_SIZE)
+            if chunk_size <= 0:
+                chunk_size = MULTIPART_CHUNK_SIZE
+            total_chunks = int(snap.get("total_chunks") or 0)
+            if total_chunks <= 0:
+                total_chunks = (int(stat.st_size) + chunk_size - 1) // chunk_size
+            received_ranges = snap.get("received") or []
+            received: set[int] = set()
+            for item in received_ranges if isinstance(received_ranges, list) else []:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    try:
+                        start, end = int(item[0]), int(item[1])
+                    except (TypeError, ValueError):
+                        continue
+                    received.update(range(max(0, start), min(total_chunks - 1, end) + 1))
+            if str(snap.get("state") or "") == "completed":
+                return snap
+            for index in range(total_chunks):
+                if index in received:
+                    continue
+                offset = index * chunk_size
+                length = min(chunk_size, int(stat.st_size) - offset)
+                chunk_ok = False
+                chunk_attempt = 0
+                flow_attempt = 0
+                while not chunk_ok:
+                    chunk_attempt += 1
+                    status, payload, resp = self._upload_request(
+                        "PUT",
+                        "/api/fs/multipart/chunk",
+                        headers={
+                            "X-Upload-Id": upload_id,
+                            "X-Chunk-Index": str(index),
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": str(length),
+                        },
+                        body_factory=lambda _offset=offset, _length=length: self._file_range_chunks(path, _offset, _length),
+                        timeout=MULTIPART_CHUNK_TIMEOUT,
+                    )
+                    message = self._upload_payload_message(payload, resp)
+                    code = payload.get("code") if isinstance(payload, dict) else None
+                    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                    state = str(data.get("state") or "")
+                    if status >= 500 or status < 200 or status >= 400 or payload is None:
+                        if chunk_attempt < MULTIPART_CHUNK_RETRY_LIMIT:
+                            time.sleep(min(1.0 * chunk_attempt, 5.0))
+                            continue
+                        if status >= 500:
+                            raise self._upload_error(f"分块上传（第 {index + 1}/{total_chunks} 块）", status, payload, resp)
+                        raise OpenListError(
+                            f"OpenList 分块上传失败（第 {index + 1}/{total_chunks} 块）："
+                            f"{self._redact(message or f'HTTP {status}')}"
+                        )
+                    if code in (429, "429", 409, "409"):
+                        flow_attempt += 1
+                        if flow_attempt > MULTIPART_FLOW_RETRY_LIMIT:
+                            raise OpenListError(f"OpenList 分块上传流控重试超限（第 {index + 1}/{total_chunks} 块）")
+                        time.sleep(min(1.0 + flow_attempt * 0.2, 5.0))
+                        continue
+                    if code in (200, "200", None) and state not in ("failed_retriable", "failed_permanent", "aborted"):
+                        if state == "completed":
+                            return data
+                        chunk_ok = True
+                        break
+                    if state in ("failed_retriable",) or "resend from chunk 0" in message.lower():
+                        raise OpenListError(
+                            f"OpenList 分块上传会话需要重试：{self._redact(message) or state}"
+                        )
+                    if state in ("failed_permanent", "aborted") or code not in (200, "200", None):
+                        raise OpenListError(
+                            f"OpenList 分块上传失败（第 {index + 1}/{total_chunks} 块）："
+                            f"{self._redact(message) or state or f'code={code}'}"
+                        )
+            status, payload, resp = self._upload_request(
+                "POST",
+                "/api/fs/multipart/complete",
+                headers={"X-Upload-Id": upload_id, "Content-Type": "application/json"},
+                body_factory=lambda: b"",
+                timeout=MULTIPART_COMPLETE_TIMEOUT,
+            )
+            message = self._upload_payload_message(payload, resp)
+            code = payload.get("code") if isinstance(payload, dict) else None
+            data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+            state = str(data.get("state") or "")
+            if status < 500 and isinstance(payload, dict) and code in (200, "200", None) and state in ("", "completed"):
+                return data or payload.get("data")
+            if state in ("failed_permanent", "aborted"):
+                raise OpenListError(f"OpenList 分块上传失败：{self._redact(message) or state}")
+            if status < 500 and isinstance(payload, dict) and code not in (200, "200", None) and state != "receiving":
+                raise OpenListError(f"OpenList 分块上传完成失败：{self._redact(message) or f'code={code}'}")
+            # complete 响应可能因反向代理超时丢失，改用只读状态轮询确认服务端流水线结果
+            deadline = time.monotonic() + min(max(float(timeout), 60.0), MULTIPART_POLL_MAX_SECONDS)
+            last_state = state or "receiving"
+            last_message = message
+            while True:
+                if time.monotonic() >= deadline:
+                    raise OpenListError(f"OpenList 分块上传完成等待超时（状态：{last_state}）")
+                time.sleep(MULTIPART_POLL_INTERVAL)
+                status, payload, resp = self._upload_request(
+                    "GET",
+                    "/api/fs/multipart/status",
+                    params={"upload_id": upload_id},
+                    headers={"Content-Type": "application/json"},
+                    body_factory=None,
+                    timeout=self.timeout,
+                )
+                message = self._upload_payload_message(payload, resp)
+                code = payload.get("code") if isinstance(payload, dict) else None
+                data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                state = str(data.get("state") or "")
+                if state == "completed" or (code in (404, "404") and "session not found" in message.lower()):
+                    return data or {"state": "completed"}
+                if state == "receiving":
+                    last_state = state
+                    continue
+                if state in ("failed_retriable", "failed_permanent", "aborted"):
+                    raise OpenListError(
+                        f"OpenList 分块上传失败（{state}）：{self._redact(message) or state}"
+                    )
+                last_state = state or last_state
+                last_message = message
+                if status >= 400 or code not in (200, "200", None):
+                    raise OpenListError(
+                        f"OpenList 分块上传状态查询失败：{self._redact(last_message) or last_state or f'HTTP {status}'}"
+                    )
+        except Exception:
+            self._abort_multipart(upload_id)
+            raise
+
     def upload_file(
         self,
         local_path: Any,
@@ -201,7 +505,7 @@ class OpenListClient:
         *,
         timeout: float = 6000.0,
     ) -> Any:
-        """流式上传本地文件到 OpenList 指定远端完整路径。"""
+        """流式上传本地文件到 OpenList 指定远端完整路径；大文件自动分块上传。"""
         path = Path(local_path)
         try:
             stat = path.stat()
@@ -212,51 +516,9 @@ class OpenListClient:
         target = "/" + str(remote_path or "").lstrip("/")
         if target == "/":
             raise OpenListError("OpenList 上传目标路径为空")
-        self.authenticate()
-        headers = self._headers(include_auth=True)
-        headers["Content-Type"] = "application/octet-stream"
-        headers["Content-Length"] = str(stat.st_size)
-        headers["Last-Modified"] = str(int(stat.st_mtime * 1000))
-        headers["File-Path"] = quote(target)
-        headers["As-Task"] = "false"
-        retried = False
-        while True:
-            try:
-                resp = self._http.request(
-                    "PUT",
-                    self._url("/api/fs/put"),
-                    headers=headers,
-                    content=self._file_chunks(path),
-                    timeout=max(float(timeout), self.timeout),
-                )
-            except OpenListError:
-                raise
-            except Exception as exc:
-                raise OpenListError(
-                    f"上传文件到 OpenList 失败，请检查所选存储实例的地址与网络（{type(exc).__name__}）"
-                ) from exc
-            status = int(getattr(resp, "status_code", 0) or 0)
-            if status in (401, 403) and not retried and self._token_from_config and self.username and self.password:
-                self.token = ""
-                self._token_from_config = False
-                self.authenticate()
-                headers["Authorization"] = self.token
-                retried = True
-                continue
-            if status in (401, 403):
-                raise OpenListError("OpenList 认证失败，请检查所选存储实例的 token 或账号密码")
-            if status >= 500:
-                message = self._response_message(resp) or f"HTTP {status}"
-                raise OpenListError(f"OpenList 服务异常（HTTP {status}）：{self._redact(message)}")
-            if status >= 400:
-                message = self._response_message(resp) or f"HTTP {status}"
-                raise OpenListError(f"OpenList 上传失败（HTTP {status}）：{self._redact(message)}")
-            payload = self._response_json(resp)
-            code = payload.get("code", 200)
-            if code in (200, "200", None):
-                return payload.get("data")
-            message = payload.get("message") or payload.get("msg") or payload.get("error") or ""
-            raise OpenListError(f"OpenList 上传失败：{self._redact(message) or f'code={code}'}")
+        if int(stat.st_size) >= MULTIPART_THRESHOLD:
+            return self._upload_multipart(path, target, stat, timeout=timeout)
+        return self._upload_single_file(path, target, stat, timeout=timeout)
 
     def login(self) -> str:
         """使用账号密码换取 OpenList 临时 token；仅保存在当前客户端内存。"""

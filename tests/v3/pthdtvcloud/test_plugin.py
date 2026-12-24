@@ -2004,3 +2004,155 @@ def test_smartstrm_client_posts_a_task_and_redacts_errors():
     assert "未配置" in SmartStrmClient("").validate()
     assert "http(s)" in SmartStrmClient("ftp://x/webhook/a").validate()
     assert "/webhook/" in SmartStrmClient("http://x:8024/settings").validate()
+
+
+def test_retry_failed_fallbacks_resets_existing_local_tasks(monkeypatch, tmp_path):
+    plugin = _make_plugin(
+        monkeypatch,
+        {"fallback_downloader": "qb", "qb_download_dir": str(tmp_path / "qb")},
+        fake_client=FakeOpenListClient(),
+    )
+    task_dir = tmp_path / "qb" / "pthdtv-1-deadbeef"
+    task_dir.mkdir(parents=True)
+    (task_dir / "Show.S01E11.mkv").write_bytes(b"video")
+    plugin._upsert_fallback_task({
+        "hash": "hash-failed",
+        "title": "心诉",
+        "task_name": "pthdtv-1-deadbeef",
+        "task_dir": str(task_dir),
+        "status": "failed",
+        "upload_attempts": 3,
+        "complete_checks": 2,
+        "stall_checks": 1,
+        "last_error": "HTTP 504",
+        "created_at": time.time(),
+    })
+    plugin._upsert_fallback_task({
+        "hash": "hash-missing",
+        "title": "无本地文件",
+        "task_name": "pthdtv-2-deadbeef",
+        "task_dir": str(tmp_path / "qb" / "pthdtv-2-deadbeef"),
+        "status": "failed",
+        "upload_attempts": 3,
+        "last_error": "HTTP 504",
+        "created_at": time.time(),
+    })
+    response = plugin.retry_failed_fallbacks()
+    assert response.success is True
+    assert "1 个失败回退任务" in response.message
+    task = plugin._get_fallback_task("hash-failed")
+    assert task["status"] == "pending"
+    assert task["upload_attempts"] == 0
+    assert task["last_error"] == ""
+    assert plugin._get_fallback_task("hash-missing")["status"] == "failed"
+    assert any(api["path"] == "/retry-fallback" for api in plugin.get_api())
+
+
+def test_openlist_client_multipart_upload_chunks_and_complete(monkeypatch, tmp_path):
+    from pthdtvcloud import openlist as openlist_mod
+
+    monkeypatch.setattr(openlist_mod.time, "sleep", lambda seconds: None)
+    chunk_size = openlist_mod.MULTIPART_CHUNK_SIZE
+    payload = b"z" * (chunk_size * 2 + 123)
+    local = tmp_path / "big.mkv"
+    local.write_bytes(payload)
+    calls = []
+    chunks = {}
+
+    def handler(call):
+        path = urlparse(call["url"]).path
+        calls.append((call["method"], path))
+        if path == "/api/fs/multipart/init":
+            assert call["method"] == "POST"
+            assert call["headers"]["X-File-Size"] == str(len(payload))
+            assert unquote(call["headers"]["File-Path"]) == "/cloud/temp/big.mkv"
+            return FakeResponse(200, {"code": 200, "data": {
+                "upload_id": "u-1",
+                "chunk_size": chunk_size,
+                "total_chunks": 3,
+                "received": [],
+                "state": "receiving",
+                "resumed": False,
+            }})
+        if path == "/api/fs/multipart/chunk":
+            idx = int(call["headers"]["X-Chunk-Index"])
+            assert call["headers"]["X-Upload-Id"] == "u-1"
+            chunks[idx] = b"".join(call["content"])
+            return FakeResponse(200, {"code": 200, "data": {"state": "receiving"}})
+        if path == "/api/fs/multipart/complete":
+            assert call["method"] == "POST"
+            assert call["headers"]["X-Upload-Id"] == "u-1"
+            return FakeResponse(200, {"code": 200, "data": {"state": "completed"}})
+        raise AssertionError(f"unexpected {call}")
+
+    client = OpenListClient("http://openlist.example:5244", token="secret", http_client=FakeHTTP(handler))
+    result = client.upload_file(local, "/cloud/temp/big.mkv")
+    assert result == {"state": "completed"}
+    assert set(chunks) == {0, 1, 2}
+    assert chunks[0] == b"z" * chunk_size
+    assert chunks[1] == b"z" * chunk_size
+    assert chunks[2] == b"z" * 123
+    assert calls == [
+        ("POST", "/api/fs/multipart/init"),
+        ("PUT", "/api/fs/multipart/chunk"),
+        ("PUT", "/api/fs/multipart/chunk"),
+        ("PUT", "/api/fs/multipart/chunk"),
+        ("POST", "/api/fs/multipart/complete"),
+    ]
+
+
+def test_openlist_client_multipart_complete_504_polls_status(monkeypatch, tmp_path):
+    from pthdtvcloud import openlist as openlist_mod
+
+    monkeypatch.setattr(openlist_mod, "MULTIPART_THRESHOLD", 10)
+    monkeypatch.setattr(openlist_mod.time, "sleep", lambda seconds: None)
+    local = tmp_path / "medium.mkv"
+    local.write_bytes(b"x" * 100)
+    calls = []
+
+    def handler(call):
+        path = urlparse(call["url"]).path
+        calls.append((call["method"], path, call.get("params")))
+        if path == "/api/fs/multipart/init":
+            return FakeResponse(200, {"code": 200, "data": {
+                "upload_id": "u-504", "chunk_size": 100, "total_chunks": 1,
+                "received": [], "state": "receiving",
+            }})
+        if path == "/api/fs/multipart/chunk":
+            assert b"".join(call["content"]) == b"x" * 100
+            return FakeResponse(200, {"code": 200, "data": {"state": "receiving"}})
+        if path == "/api/fs/multipart/complete":
+            return FakeResponse(504, None, text="<html>504 Gateway Timeout</html>")
+        if path == "/api/fs/multipart/status":
+            assert call["params"] == {"upload_id": "u-504"}
+            return FakeResponse(200, {"code": 200, "data": {"state": "completed"}})
+        raise AssertionError(f"unexpected {call}")
+
+    client = OpenListClient("http://openlist.example:5244", token="secret", http_client=FakeHTTP(handler))
+    result = client.upload_file(local, "/cloud/temp/medium.mkv")
+    assert result == {"state": "completed"}
+    assert ("POST", "/api/fs/multipart/complete", None) in calls
+    assert ("GET", "/api/fs/multipart/status", {"upload_id": "u-504"}) in calls
+
+
+def test_openlist_client_multipart_disabled_falls_back_to_single_put(monkeypatch, tmp_path):
+    from pthdtvcloud import openlist as openlist_mod
+
+    monkeypatch.setattr(openlist_mod, "MULTIPART_THRESHOLD", 10)
+    local = tmp_path / "small.bin"
+    local.write_bytes(b"abc" * 10)
+    calls = []
+
+    def handler(call):
+        path = urlparse(call["url"]).path
+        calls.append((call["method"], path))
+        if path == "/api/fs/multipart/init":
+            return FakeResponse(200, {"code": 403, "message": "multipart upload is disabled"})
+        if path == "/api/fs/put":
+            assert b"".join(call["content"]) == b"abc" * 10
+            return FakeResponse(200, {"code": 200, "data": None})
+        raise AssertionError(f"unexpected {call}")
+
+    client = OpenListClient("http://openlist.example:5244", token="secret", http_client=FakeHTTP(handler))
+    assert client.upload_file(local, "/cloud/temp/small.bin") is None
+    assert calls == [("POST", "/api/fs/multipart/init"), ("PUT", "/api/fs/put")]

@@ -84,7 +84,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 1. 在 `qb_download_dir` 下创建本次唯一任务子目录 `pthdtv-<timestamp>-<随机>`，把该目录作为 qB 保存路径提交下载；继续沿用广告过滤、集数推导和 `custom_words` 规则；
 2. 插件通过 MoviePilot 定时服务每 30 秒只检查自己记录的回退任务，只认 `qb_download_dir` 中该任务子目录；
 3. qB 下载完成后校验本地视频/字幕文件，排除 `.!qB` 未完成临时文件与广告附件；
-4. 通过 OpenList `/api/fs/put` 流式上传到 `cloud_temp_dir` 下本次任务子目录，逐文件校验远端存在且大小一致；校验通过后整体移动到 `cloud_pending_dir`，避免半成品被目录监控提前整理；
+4. 通过 OpenList `/api/fs/put` 流式上传到 `cloud_temp_dir` 下本次任务子目录；超过 4MB 的文件自动使用 OpenList multipart 接口（`/api/fs/multipart/init|chunk|complete|status|abort`）按 4MB 分块上传并轮询状态，规避反向代理单请求超时；逐文件校验远端存在且大小一致后整体移动到 `cloud_pending_dir`，避免半成品被目录监控提前整理；
 5. 上传成功后调用 qB 模块 `remove_torrents(delete_file=True)` 删除 qB 任务与本地下载文件；清理失败保留“等待清理 qB 任务”状态下次只重试清理，不重复上传；
 6. 待整理目录之后的 MoviePilot 监控整理、订阅刷新与整理后残留清理完全沿用云收藏流程。
 
@@ -138,7 +138,7 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 
 ## 测试连接与配置校验
 
-插件详情 API：`POST /api/v1/plugin/PthdtvCloud/test`（需要登录态 Bearer），依次校验并返回中文错误：
+插件详情 API：`POST /api/v1/plugin/PthdtvCloud/test`（需要登录态 Bearer），依次校验并返回中文错误；`POST /api/v1/plugin/PthdtvCloud/retry-fallback` 可将本地文件仍存在的失败回退任务重置为待上传重试：
 
 1. 云添加临时目录/待整理目录合法且不重叠；
 2. 已选择 OpenList 存储实例，且该实例存在、`type=alist`、地址与凭据可用；
