@@ -188,7 +188,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -1350,6 +1350,10 @@ class PthdtvCloud(_PluginBase):
         """只认本插件搜索结果产生的下载，PT 或其它站点资源不接管。"""
         if cookie:
             if cookie in self._owned_cookies:
+                return True
+            # 与 Pthdtv 原版保持一致：宿主传入的 Cookie 经过规范化后可能不完全一致，
+            # 带站点专属 Cookie 前缀的下载仍视为本插件资源。
+            if "oefx_2132_" in cookie:
                 return True
             try:
                 client = self._get_client() if self._logged_in else None

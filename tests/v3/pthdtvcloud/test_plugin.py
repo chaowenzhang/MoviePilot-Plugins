@@ -1078,6 +1078,21 @@ def test_pt_and_non_own_resources_return_none_without_cloud_attempt(monkeypatch)
     ) is None
 
 
+def test_download_recognizes_site_cookie_marker_after_search(monkeypatch):
+    """宿主传入的站点 Cookie 规范化后与缓存值不同，仍应识别为本插件并触发云收藏。"""
+    client = FakeOpenListClient()
+    client.task_responses = [{"state": 2, "status": "completed"}]
+    plugin = _make_plugin(monkeypatch, fake_client=client)
+    result = plugin.download(
+        content=_torrent_bytes(size=1024),
+        download_dir=Path("/d"),
+        cookie="oefx_2132_sid=host-normalized; oefx_2132_auth=token",
+    )
+    assert result and "云收藏成功" in result[3]
+    assert plugin._stats["cloud_attempts"] == 1
+    assert client.add_calls
+
+
 # ---------------------------------------------------------------------------
 # 统计、日志脱敏、搜索与测试连接
 # ---------------------------------------------------------------------------
