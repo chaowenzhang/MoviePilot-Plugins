@@ -45,10 +45,11 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `max_pages` | 最多搜索页数（最多 5 页） | `5` |
 | `max_attachments` | 每帖最多附件数 | `2` |
 | `openlist_storage` | 从 MoviePilot 已配置存储中选择的 `type=alist` 实例 ID | 空 |
-| `cloud_temp_dir` | OpenList 云添加临时目录（不监控） | 空 |
-| `cloud_pending_dir` | OpenList 待整理目录（监控整理到库） | 空 |
-| `offline_tool` | OpenList 离线下载工具 | `GuangYaPan` |
-| `delete_policy` | 删除策略四选一，见下文 | `delete_on_upload_succeed` |
+| `cloud_temp_dir` | OpenList 云添加临时目录（不监控）；配置页提供已有目录候选并可手输 | 空 |
+| `cloud_pending_dir` | OpenList 待整理目录（监控整理到库）；配置页提供已有目录候选并可手输 | 空 |
+| `offline_tool` | OpenList 离线下载工具；配置页自动读取当前路径可用工具供下拉/可手输 | `GuangYaPan` |
+| `keep_failed_cloud_temp` | 失败/超时后是否保留本次云添加临时子目录（排障用）；默认关闭（成功/失败都清理） | 关闭 |
+| `delete_policy` | 兼容旧配置的删除策略字段；表单已简化为上面的开关 | `delete_on_upload_succeed` |
 | `cloud_timeout_seconds` | 云收藏轮询超时（秒），超时后取消任务并按失败清理 | `30` |
 | `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
 | `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务 | 空 |
@@ -59,6 +60,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `smartstrm_path_map` | 可选，多行映射，每行 `整理后媒体库路径前缀=SmartStrm任务名`，多个任务名可用逗号分隔；配置映射后优先按最长前缀匹配，未匹配则不触发 | 空 |
 | `smartstrm_delay_seconds` | 通知 SmartStrm 后延迟执行秒数 | `0` |
 | `smartstrm_debounce_seconds` | SmartStrm 同一任务防抖秒数，避免连续整理多集时重复触发 | `60` |
+| `log_level` | 日志等级：`simple` 精简（默认，仅关键结果与失败）、`standard` 标准（含流程/搜索/通知）、`debug` 调试（含轮询与详细排查） | `simple` |
 
 在 MoviePilot 整理完成（`TransferComplete` / `SubtitleTransferComplete`）后，插件会自动检查待整理目录：删除已不再包含视频/字幕的残留目录，以及根目录下广告图片、文本、旧 `torrent` 等非媒体文件；仍含视频或字幕的目录不会被误删。
 
@@ -74,6 +76,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `delete_always`（总是删除） | 删除本次临时子目录 | 删除本次临时子目录 |
 
 - 失败/超时后无论删除与否，只要配置了 `fallback_downloader`，都会回退调用该下载器；清理报错只记录日志，不阻断回退。
+- 主配置表单已精简：站点地址、轮询/缓存/站点排序/最大数量、SmartStrm 延迟与防抖等移入“高级设置”折叠区；`offline_tool`/`cloud_temp_dir`/`cloud_pending_dir`/`qb_download_dir` 在打开配置页时自动生成候选（OpenList 读取失败时仍可手动输入，不阻塞表单）。
 - 未配置 `fallback_downloader` 时，失败/超时后不会自动落到 MoviePilot 默认下载器。
 - 成功时返回带种子 info_hash 的非空四元组，阻止 MoviePilot 继续调用默认下载器。
 
@@ -138,7 +141,7 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 
 ## 测试连接与配置校验
 
-插件详情 API：`POST /api/v1/plugin/PthdtvCloud/test`（需要登录态 Bearer），依次校验并返回中文错误；`POST /api/v1/plugin/PthdtvCloud/retry-fallback` 可将本地文件仍存在的失败回退任务重置为待上传重试：
+插件详情 API：`POST /api/v1/plugin/PthdtvCloud/test`（需要登录态 Bearer），依次校验并返回中文错误；`POST /api/v1/plugin/PthdtvCloud/retry-fallback` 可将本地文件仍存在的失败回退任务重置为待上传重试，传入 JSON `{"hash": "任务hash"}` 时只重试指定任务；插件数据页“最近回退下载任务”中可恢复的失败任务提供“重试上传”按钮：
 
 1. 云添加临时目录/待整理目录合法且不重叠；
 2. 已选择 OpenList 存储实例，且该实例存在、`type=alist`、地址与凭据可用；

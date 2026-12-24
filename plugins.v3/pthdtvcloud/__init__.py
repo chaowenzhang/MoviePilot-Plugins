@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from app import schemas
+from fastapi import Body
 from app.schemas.types import EventType, MediaType
 from app.sdk.config import settings as runtime_settings
 from app.sdk.events import Event, eventmanager
@@ -57,7 +58,7 @@ DELETE_POLICY_LABELS = {
 }
 DEFAULT_DELETE_POLICY = "delete_on_upload_succeed"
 DEFAULT_OFFLINE_TOOL = "GuangYaPan"
-DEFAULT_CLOUD_TIMEOUT = 30.0
+DEFAULT_CLOUD_TIMEOUT = 60.0
 DEFAULT_CLOUD_POLL = 5.0
 FALLBACK_POLL_SECONDS = 30
 FALLBACK_TASK_TIMEOUT_SECONDS = 24 * 3600
@@ -71,6 +72,13 @@ SMARTSTRM_DEFAULT_DEBOUNCE = 60
 SMARTSTRM_MAX_DELAY = 3600
 SMARTSTRM_MAX_DEBOUNCE = 3600
 SMARTSTRM_MAX_ATTEMPTS = 2
+LOG_LEVEL_OPTIONS = (
+    ("simple", "精简（仅关键结果与失败）"),
+    ("standard", "标准（含流程与通知）"),
+    ("debug", "调试（含轮询与详细排查）"),
+)
+LOG_LEVEL_RANK = {"simple": 1, "standard": 2, "debug": 3}
+DEFAULT_LOG_LEVEL = "simple"
 FALLBACK_STATUS_LABELS = {
     "pending": "等待 qB 下载",
     "uploading": "上传待整理目录中",
@@ -267,7 +275,7 @@ class PthdtvCloud(_PluginBase):
         "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -326,6 +334,9 @@ class PthdtvCloud(_PluginBase):
         self._active_task_dirs: set[str] = set()
         self._stats_lock = threading.RLock()
         self._stats: Dict[str, Any] = self._default_stats()
+        self._log_level = DEFAULT_LOG_LEVEL
+        self._log_rank = LOG_LEVEL_RANK[DEFAULT_LOG_LEVEL]
+        self._keep_failed_cloud_temp = False
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -349,10 +360,15 @@ class PthdtvCloud(_PluginBase):
         self._cloud_temp_dir = _clean_config_path(config.get("cloud_temp_dir"))
         self._cloud_pending_dir = _clean_config_path(config.get("cloud_pending_dir"))
         self._offline_tool = str(config.get("offline_tool") or DEFAULT_OFFLINE_TOOL).strip() or DEFAULT_OFFLINE_TOOL
-        policy = str(config.get("delete_policy") or DEFAULT_DELETE_POLICY).strip()
-        if policy not in DELETE_POLICIES:
-            logger.warning(f"【{self.plugin_name}】删除策略配置无效，使用默认值 {DEFAULT_DELETE_POLICY}")
-            policy = DEFAULT_DELETE_POLICY
+        if "keep_failed_cloud_temp" in config:
+            self._keep_failed_cloud_temp = bool(config.get("keep_failed_cloud_temp"))
+            policy = "delete_on_upload_succeed" if self._keep_failed_cloud_temp else "delete_always"
+        else:
+            policy = str(config.get("delete_policy") or DEFAULT_DELETE_POLICY).strip()
+            if policy not in DELETE_POLICIES:
+                logger.warning(f"【{self.plugin_name}】删除策略配置无效，使用默认值 {DEFAULT_DELETE_POLICY}")
+                policy = DEFAULT_DELETE_POLICY
+            self._keep_failed_cloud_temp = policy in ("delete_on_upload_succeed", "delete_never")
         self._delete_policy = policy
         self._cloud_timeout_seconds = _clamp_float(
             config.get("cloud_timeout_seconds"), 0.0, 3600.0, DEFAULT_CLOUD_TIMEOUT
@@ -375,6 +391,11 @@ class PthdtvCloud(_PluginBase):
         self._smartstrm_debounce_seconds = _clamp_int(
             config.get("smartstrm_debounce_seconds"), 0, SMARTSTRM_MAX_DEBOUNCE, SMARTSTRM_DEFAULT_DEBOUNCE
         )
+        log_level = str(config.get("log_level") or DEFAULT_LOG_LEVEL).strip().lower()
+        if log_level not in LOG_LEVEL_RANK:
+            log_level = DEFAULT_LOG_LEVEL
+        self._log_level = log_level
+        self._log_rank = LOG_LEVEL_RANK[log_level]
         self._stats_lock = getattr(self, "_stats_lock", threading.RLock())
         self._stats = self._load_stats()
         self._reset_client()
@@ -392,16 +413,18 @@ class PthdtvCloud(_PluginBase):
             path_error = self._validate_cloud_paths()
             if path_error:
                 logger.warning(f"【{self.plugin_name}】云盘路径配置提示：{path_error}")
-            logger.info(
+            self._log_info(
                 f"高清剧集网（云盘版）插件已启用：账号{'已配置' if self._username and self._password else '未配置'}，"
                 f"OpenList 存储实例{'已选择' if self._openlist_storage else '未选择'}，"
                 f"离线工具 {self._offline_tool}，删除策略 {self._delete_policy}，"
                 f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}，"
                 f"qB 下载目录 {self._qb_download_dir or '未配置'}，"
-                f"SmartStrm 联动{'已启用' if self._smartstrm_enabled else '未启用'}"
+                f"SmartStrm 联动{'已启用' if self._smartstrm_enabled else '未启用'}，"
+                f"日志等级 {self._log_level}",
+                level="standard",
             )
         else:
-            logger.info("高清剧集网（云盘版）插件未启用")
+            self._log_info("高清剧集网（云盘版）插件未启用", level="standard")
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -461,469 +484,297 @@ class PthdtvCloud(_PluginBase):
             "kwargs": {"seconds": FALLBACK_POLL_SECONDS},
         }]
 
+    def _form_openlist_client(self, timeout: float = 2.0) -> Optional[OpenListClient]:
+        """为配置表单动态读取信息创建短超时 OpenList 客户端；失败返回 None。"""
+        storage_id = str(getattr(self, "_openlist_storage", "") or "").strip()
+        if not storage_id:
+            return None
+        try:
+            storage = self._resolve_openlist_storage()
+            return OpenListClient(
+                url=storage.get("url", ""),
+                token=storage.get("token", ""),
+                username=storage.get("username", ""),
+                password=storage.get("password", ""),
+                timeout=timeout,
+            )
+        except Exception as exc:
+            self._log_debug(f"【{self.plugin_name}】表单读取 OpenList 配置失败：{self._safe_error(f'{type(exc).__name__}: {exc}')}")
+            return None
+
+    @staticmethod
+    def _combobox_items(values: List[str]) -> List[Dict[str, str]]:
+        """把候选值去重并转换为 VCombobox items。"""
+        seen: List[str] = []
+        for value in values:
+            text = str(value or "").strip()
+            if text and text not in seen:
+                seen.append(text)
+        return [{"title": value, "value": value} for value in seen]
+
+    def _openlist_tool_options(self) -> List[Dict[str, str]]:
+        """读取当前 OpenList 存储/路径可用离线下载工具作为下拉候选。"""
+        values: List[str] = []
+        current = str(getattr(self, "_offline_tool", "") or "").strip()
+        client: Optional[OpenListClient] = None
+        try:
+            client = self._form_openlist_client(timeout=2.5)
+            if client is not None:
+                paths: List[str] = []
+                temp = str(getattr(self, "_cloud_temp_dir", "") or "").strip()
+                if temp.startswith("/"):
+                    paths.append(temp)
+                paths.append("/")
+                for path in paths:
+                    try:
+                        for tool in client.list_offline_tools(path) or []:
+                            if tool and tool not in values:
+                                values.append(str(tool))
+                    except Exception:
+                        continue
+        except Exception as exc:
+            self._log_debug(f"【{self.plugin_name}】读取 OpenList 工具列表失败：{type(exc).__name__}")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        if current:
+            values = [current] + [item for item in values if item != current]
+        if not values:
+            values = [DEFAULT_OFFLINE_TOOL]
+        return self._combobox_items(values)
+
+    def _openlist_directory_options(self) -> List[Dict[str, str]]:
+        """读取当前 OpenList 存储已有目录作为路径候选（限深度/数量，带短超时）。"""
+        values: List[str] = []
+        seen: set[str] = set()
+
+        def add(path_value: Any) -> None:
+            cleaned = _clean_config_path(path_value)
+            if not cleaned or not cleaned.startswith("/") or cleaned == "/":
+                return
+            if cleaned not in seen and len(values) < 200:
+                seen.add(cleaned)
+                values.append(cleaned)
+
+        add(getattr(self, "_cloud_temp_dir", ""))
+        add(getattr(self, "_cloud_pending_dir", ""))
+        client: Optional[OpenListClient] = None
+        try:
+            client = self._form_openlist_client(timeout=2.0)
+            if client is not None:
+                deadline = time.monotonic() + 3.0
+                queue: List[Tuple[str, int]] = [("/", 0)]
+                visited = {"/"}
+                while queue and len(values) < 200 and time.monotonic() < deadline:
+                    path, depth = queue.pop(0)
+                    try:
+                        items = client.fs_list(path, refresh=False, missing_ok=True) or []
+                    except Exception:
+                        continue
+                    for item in items:
+                        if not isinstance(item, dict) or not self._is_dir_item(item):
+                            continue
+                        name = str(item.get("name") or "").strip()
+                        if not name or name.startswith("."):
+                            continue
+                        child = posixpath.normpath(posixpath.join(path, name))
+                        add(child)
+                        if depth < 3 and child not in visited and len(queue) < 120:
+                            visited.add(child)
+                            queue.append((child, depth + 1))
+        except Exception as exc:
+            self._log_debug(f"【{self.plugin_name}】读取 OpenList 目录候选失败：{type(exc).__name__}")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        return self._combobox_items(values)
+
+    def _local_directory_options(self) -> List[Dict[str, str]]:
+        """读取本机共享 /strm 下已有目录作为 qB 下载目录候选。"""
+        values: List[str] = ["/strm/pthdtvcloud"]
+        root = Path("/strm")
+        if root.is_dir():
+            try:
+                for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                    if item.is_dir() and not item.name.startswith("."):
+                        values.append(str(item))
+                        if len(values) >= 60:
+                            break
+            except OSError:
+                pass
+        current = str(getattr(self, "_qb_download_dir", "") or "").strip()
+        if current:
+            values.insert(0, current)
+        return self._combobox_items(values)
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回配置页面和默认配置。"""
         storage_items = self._storage_options()
         downloader_items = self._downloader_options()
-        policy_items = [
-            {"title": DELETE_POLICY_LABELS[value], "value": value}
-            for value in DELETE_POLICIES
+        offline_items = self._openlist_tool_options()
+        directory_items = self._openlist_directory_options()
+        local_dir_items = self._local_directory_options()
+        log_items = [{"title": title, "value": value} for value, title in LOG_LEVEL_OPTIONS]
+
+        def field(component: str, model: str, label: str, **props: Any) -> Dict[str, Any]:
+            data = {"model": model, "label": label}
+            data.update(props)
+            return {"component": component, "props": data}
+
+        def col(md: int, *content: Any) -> Dict[str, Any]:
+            return {
+                "component": "VCol",
+                "props": {"cols": 12, "md": md},
+                "content": [item for item in content if item is not None],
+            }
+
+        def row(*columns: Any) -> Dict[str, Any]:
+            return {"component": "VRow", "content": [item for item in columns if item is not None]}
+
+        def combobox(model: str, label: str, items: List[Dict[str, str]], **props: Any) -> Dict[str, Any]:
+            return field(
+                "VCombobox", model, label,
+                items=items, **{"item-title": "title", "item-value": "value", **props},
+            )
+
+        main_content = [
+            row(
+                col(4, field("VSwitch", "enabled", "启用插件", **{
+                    "hint": "启用后参与 MoviePilot 搜索与订阅。", "persistent-hint": True,
+                })),
+                col(4, field("VTextField", "username", "站点用户名")),
+                col(4, field("VTextField", "password", "站点密码", type="password")),
+            ),
+            row(
+                col(6, field("VSelect", "openlist_storage", "OpenList 存储实例", items=storage_items, **{
+                    "hint": "只列出 MoviePilot 已配置的 type=alist 存储实例；凭据运行时实时读取。",
+                    "persistent-hint": True,
+                })),
+                col(6, combobox("offline_tool", "离线下载工具（OpenList）", offline_items, **{
+                    "hint": "自动读取当前 OpenList 路径可用工具；读取失败时可手动输入，默认 GuangYaPan。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(6, combobox("cloud_temp_dir", "云添加临时目录（OpenList）", directory_items, **{
+                    "placeholder": "/光鸭/云下载/云下载临时",
+                    "hint": "从 OpenList 已有目录选择或手动输入；每次云收藏在此创建唯一任务子目录，MoviePilot 不要监控此目录。",
+                    "persistent-hint": True,
+                })),
+                col(6, combobox("cloud_pending_dir", "待整理目录（OpenList）", directory_items, **{
+                    "placeholder": "/光鸭/云下载/云下载待整理",
+                    "hint": "从 OpenList 已有目录选择或手动输入；云收藏成功后移至此，由 MoviePilot 目录监控自动整理；不能与临时目录相同或嵌套。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(4, field("VTextField", "cloud_timeout_seconds", "云收藏超时（秒）", **{
+                    "type": "number", "hint": "默认 60；超时后取消云任务并进入回退流程。", "persistent-hint": True,
+                })),
+                col(4, field("VSelect", "fallback_downloader", "回退下载器（可选）", items=downloader_items, **{
+                    "hint": "留空表示失败后不再提交下载器；选择后失败/超时由下载器下载到专用目录，完成自动上传待整理目录并清理。",
+                    "persistent-hint": True,
+                })),
+                col(4, combobox("qb_download_dir", "qB 下载目录（本地共享路径）", local_dir_items, **{
+                    "placeholder": "/strm/pthdtvcloud",
+                    "hint": "MP 与下载器容器都可见的同一路径；插件只监控该目录下自己创建的任务子目录，不要给此目录配置 MP 目录监控。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(3, field("VSwitch", "smartstrm_enabled", "启用 SmartStrm 整理后联动", **{
+                    "hint": "本插件任务整理完成后通知 SmartStrm 执行任务生成 STRM；仅对本插件待整理目录来源生效。",
+                    "persistent-hint": True,
+                })),
+                col(5, field("VTextField", "smartstrm_webhook_url", "SmartStrm Webhook 地址", **{
+                    "type": "password",
+                    "hint": "SmartStrm 系统设置 → Webhook 完整地址（包含 /webhook/<token>）；仅在插件配置保存，日志与错误不输出。",
+                    "persistent-hint": True,
+                })),
+                col(4, field("VTextField", "smartstrm_task_name", "SmartStrm 默认任务名", **{
+                    "placeholder": "电视剧",
+                    "hint": "未配置路径映射或目标路径未匹配映射时使用；多个任务用逗号分隔。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(12, field("VTextarea", "smartstrm_path_map", "SmartStrm 路径映射（可选，多行）", **{
+                    "rows": 2,
+                    "placeholder": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影",
+                    "hint": "每行一项：整理后的媒体库路径前缀=SmartStrm 任务名，优先于默认任务名；多个任务名用逗号分隔。",
+                    "persistent-hint": True,
+                })),
+            ),
         ]
-        return [
+        advanced_content = [
+            row(
+                col(6, field("VTextField", "base_url", "站点地址", placeholder=DEFAULT_BASE)),
+                col(6, field("VTextField", "callback_base_url", "回调基础地址（可选）", **{
+                    "hint": "留空优先使用 APP_DOMAIN；一般无需修改。", "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(4, field("VTextField", "min_interval", "请求最小间隔（秒）", type="number")),
+                col(4, field("VTextField", "cache_ttl", "搜索缓存（秒）", type="number")),
+                col(4, field("VTextField", "cloud_poll_seconds", "轮询间隔（秒）", type="number")),
+            ),
+            row(
+                col(4, field("VTextField", "max_posts", "单次最多处理帖子数", type="number")),
+                col(4, field("VTextField", "max_pages", "最多搜索页数", type="number")),
+                col(4, field("VTextField", "max_attachments", "每帖最多附件数", type="number")),
+            ),
+            row(
+                col(4, field("VTextField", "site_order", "站点排序值", type="number")),
+                col(4, field("VTextField", "resource_priority", "资源优先级", type="number")),
+                col(4, field("VSelect", "log_level", "日志等级", items=log_items, **{
+                    "hint": "精简只输出关键结果与失败；调试输出轮询与详细排查信息。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
+                col(6, field("VSwitch", "keep_failed_cloud_temp", "失败时保留云添加临时目录（排障用）", **{
+                    "hint": "默认关闭：成功/失败都自动清理本次云添加临时子目录；开启后失败/超时保留供排障。",
+                    "persistent-hint": True,
+                })),
+                col(3, field("VTextField", "smartstrm_delay_seconds", "SmartStrm 延迟（秒）", type="number")),
+                col(3, field("VTextField", "smartstrm_debounce_seconds", "SmartStrm 防抖（秒）", type="number")),
+            ),
+        ]
+        form_content = main_content + [
             {
-                "component": "VForm",
+                "component": "VAlert",
+                "props": {
+                    "type": "info",
+                    "variant": "tonal",
+                    "class": "mt-1 mb-2",
+                    "text": (
+                        "仅处理高清剧集网（本插件自己）的资源，PT 站点资源会交回 MoviePilot 原生下载流程。"
+                        "OpenList 建议使用 v4.2.10+ 并配置好光鸭驱动与 GuangYaPan 离线下载工具；"
+                        "大文件上传自动使用 OpenList 分块上传，规避反向代理单请求超时。"
+                    ),
+                },
+            },
+            {
+                "component": "VExpansionPanels",
+                "props": {"variant": "accordion", "multiple": True},
                 "content": [
                     {
-                        "component": "VRow",
+                        "component": "VExpansionPanel",
                         "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "enabled",
-                                            "label": "启用插件",
-                                            "hint": "启用后参与 MoviePilot 的搜索与订阅。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "base_url",
-                                            "label": "站点地址",
-                                            "placeholder": DEFAULT_BASE,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "callback_base_url",
-                                            "label": "回调基础地址（可选）",
-                                            "hint": "供宿主/旧地址兼容拉取插件签名种子；云收藏优先使用 magnet。留空优先使用 APP_DOMAIN。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "username",
-                                            "label": "用户名",
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "password",
-                                            "label": "密码",
-                                            "type": "password",
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "min_interval",
-                                            "label": "请求最小间隔（秒）",
-                                            "type": "number",
-                                            "hint": "两次站点请求之间的最小间隔，默认 0.3。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "cache_ttl",
-                                            "label": "搜索缓存（秒）",
-                                            "type": "number",
-                                            "hint": "相同关键词的结果缓存时长，默认 300。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "site_order",
-                                            "label": "站点排序值",
-                                            "type": "number",
-                                            "hint": "0-999，越小越靠前，默认 0。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "resource_priority",
-                                            "label": "资源优先级",
-                                            "type": "number",
-                                            "hint": "0-999，越大越优先，默认 100。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "max_posts",
-                                            "label": "单次最多处理帖子数",
-                                            "type": "number",
-                                            "hint": "默认 200，最多 500；按标题识别时无需逐帖访问。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "max_pages",
-                                            "label": "最多搜索页数",
-                                            "type": "number",
-                                            "hint": "默认 5，最多 5 页（每页约 50 帖）。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "max_attachments",
-                                            "label": "每帖最多附件数",
-                                            "type": "number",
-                                            "hint": "默认 2。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "openlist_storage",
-                                            "label": "OpenList 存储实例",
-                                            "items": storage_items,
-                                            "hint": "只列出 MoviePilot 已配置的 type=alist 存储实例；凭据在运行时实时读取，不保存到插件配置。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "offline_tool",
-                                            "label": "离线下载工具",
-                                            "placeholder": DEFAULT_OFFLINE_TOOL,
-                                            "hint": "OpenList 离线下载工具名，默认 GuangYaPan；需在 OpenList 中已配置可用。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "cloud_temp_dir",
-                                            "label": "云添加临时目录（OpenList 路径）",
-                                            "placeholder": "/pthdtv_cloud_temp",
-                                            "hint": "每次云收藏在此创建唯一子目录；MoviePilot 不要监控此目录。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "cloud_pending_dir",
-                                            "label": "待整理目录（OpenList 路径）",
-                                            "placeholder": "/pthdtv_cloud_pending",
-                                            "hint": "云收藏成功后文件移动至此，由 MoviePilot 目录监控自动整理；不能与临时目录相同或互相嵌套。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "delete_policy",
-                                            "label": "删除策略",
-                                            "items": policy_items,
-                                            "hint": "既透传给 OpenList，也由插件按任务结果清理本次唯一临时子目录。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "cloud_timeout_seconds",
-                                            "label": "云收藏超时（秒）",
-                                            "type": "number",
-                                            "hint": "默认 30。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "cloud_poll_seconds",
-                                            "label": "轮询间隔（秒）",
-                                            "type": "number",
-                                            "hint": "默认 5。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "fallback_downloader",
-                                            "label": "回退下载器（可选）",
-                                            "items": downloader_items,
-                                            "hint": "留空表示云收藏失败后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "qb_download_dir",
-                                            "label": "qB 下载目录（本地共享路径）",
-                                            "placeholder": "/strm/pthdtvcloud",
-                                            "hint": "使用回退下载器时填写 MoviePilot 与下载器容器都可见的同一路径；插件只监控该目录下自己创建的任务子目录，不要给此目录配置 MP 目录监控。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "smartstrm_enabled",
-                                            "label": "启用 SmartStrm 整理后联动",
-                                            "hint": "本插件任务整理完成后通知 SmartStrm 执行任务生成 STRM；仅对来自待整理目录的整理事件生效。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 8},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "smartstrm_webhook_url",
-                                            "label": "SmartStrm Webhook 地址",
-                                            "type": "password",
-                                            "hint": "SmartStrm 系统设置 → Webhook 中的完整地址（包含 /webhook/<token>）；凭据仅保存在插件配置中，日志与错误不会输出敏感内容。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "smartstrm_task_name",
-                                            "label": "SmartStrm 默认任务名",
-                                            "placeholder": "电视剧",
-                                            "hint": "未配置路径映射或目标路径未匹配映射时使用；多个任务名用逗号分隔。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextarea",
-                                        "props": {
-                                            "model": "smartstrm_path_map",
-                                            "label": "SmartStrm 路径映射（可选，多行）",
-                                            "rows": 2,
-                                            "placeholder": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影",
-                                            "hint": "每行一项：整理后的媒体库路径前缀=SmartStrm 任务名，优先于默认任务名；多个任务名用逗号分隔。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "smartstrm_delay_seconds",
-                                            "label": "SmartStrm 延迟（秒）",
-                                            "type": "number",
-                                            "hint": "收到通知后延迟执行秒数，默认 0。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "smartstrm_debounce_seconds",
-                                            "label": "SmartStrm 防抖（秒）",
-                                            "type": "number",
-                                            "hint": "同一任务防抖秒数，默认 60，避免连续整理多集时重复触发。",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VAlert",
-                                        "props": {
-                                            "type": "info",
-                                            "variant": "tonal",
-                                            "text": (
-                                                "仅处理高清剧集网（本插件自己）的资源，PT 站点资源会交回 MoviePilot 原生下载流程。"
-                                                "OpenList 建议使用 v4.2.10+ 并配置好光鸭驱动与 GuangYaPan 离线下载工具；"
-                                                "若 OpenList 光鸭存储与临时目录同盘，会直落到目标目录，插件仍按删除策略清理本次唯一临时子目录。"
-                                                "配置回退下载器时还需填写 MP 与下载器共享的 qB 下载目录；回退任务上传成功后会清理 qB 任务与本地文件。"
-                                                "启用 SmartStrm 联动后，待整理目录中的任务整理完成后会通知 SmartStrm 执行对应任务生成 STRM。"
-                                            ),
-                                        },
-                                    }
-                                ],
-                            },
+                            {"component": "VExpansionPanelTitle", "text": "高级设置（日志等级、轮询与站点参数，一般无需修改）"},
+                            {"component": "VExpansionPanelText", "content": advanced_content},
                         ],
                     }
                 ],
-            }
-        ], {
+            },
+        ]
+        return [{"component": "VForm", "content": form_content}], {
             "enabled": False,
             "base_url": DEFAULT_BASE,
             "username": "",
@@ -941,7 +792,8 @@ class PthdtvCloud(_PluginBase):
             "cloud_pending_dir": "",
             "offline_tool": DEFAULT_OFFLINE_TOOL,
             "delete_policy": DEFAULT_DELETE_POLICY,
-            "cloud_timeout_seconds": 30,
+            "keep_failed_cloud_temp": bool(getattr(self, "_keep_failed_cloud_temp", False)),
+            "cloud_timeout_seconds": 60,
             "cloud_poll_seconds": 5,
             "fallback_downloader": "",
             "qb_download_dir": "",
@@ -951,6 +803,7 @@ class PthdtvCloud(_PluginBase):
             "smartstrm_path_map": "",
             "smartstrm_delay_seconds": 0,
             "smartstrm_debounce_seconds": SMARTSTRM_DEFAULT_DEBOUNCE,
+            "log_level": str(getattr(self, "_log_level", DEFAULT_LOG_LEVEL)),
         }
 
     @staticmethod
@@ -1002,6 +855,7 @@ class PthdtvCloud(_PluginBase):
             f"回退下载器：{self._fallback_downloader or '未配置'}；"
             f"qB 下载目录：{self._qb_download_dir or '未配置'}；"
             f"SmartStrm 联动：{'已启用' if self._smartstrm_enabled else '未启用'}；"
+            f"日志等级：{self._log_level}；"
             f"最近搜索：{stats.get('last_search_at') or '暂无'}。"
         )
         components: List[dict] = [
@@ -1272,21 +1126,59 @@ class PthdtvCloud(_PluginBase):
             reverse=True,
         )
         fallback_rows = []
+        recoverable = []
         for item in fallback_tasks[:10]:
             try:
                 stamp = datetime.fromtimestamp(float(item.get("updated_at") or item.get("created_at") or 0)).strftime("%Y-%m-%d %H:%M:%S")
             except (TypeError, ValueError, OSError):
                 stamp = ""
+            task_status = str(item.get("status") or "")
+            action_cell: Any = "-"
+            if task_status == "failed" and self._fallback_local_files_exist(item):
+                recoverable.append(str(item.get("hash") or ""))
+                action_cell = {
+                    "component": "VBtn",
+                    "props": {
+                        "size": "small",
+                        "variant": "tonal",
+                        "color": "primary",
+                        "prepend-icon": "mdi-replay",
+                        "class": "me-1",
+                    },
+                    "text": "重试上传",
+                    "events": {
+                        "click": {
+                            "api": f"plugin/{self.__class__.__name__}/retry-fallback",
+                            "method": "post",
+                            "params": {"hash": str(item.get("hash") or "")},
+                        }
+                    },
+                }
             fallback_rows.append([
                 stamp,
                 str(item.get("title") or item.get("hash") or "-"),
-                FALLBACK_STATUS_LABELS.get(str(item.get("status") or ""), str(item.get("status") or "-")),
+                FALLBACK_STATUS_LABELS.get(task_status, task_status or "-"),
                 str(item.get("last_error") or ""),
+                action_cell,
             ])
+        if recoverable:
+            components.append({
+                "component": "div",
+                "props": {"class": "mt-3 d-flex flex-wrap ga-2"},
+                "content": [{
+                    "component": "VBtn",
+                    "props": {"size": "small", "variant": "tonal", "color": "primary", "prepend-icon": "mdi-replay"},
+                    "text": "重试全部可恢复失败任务",
+                    "events": {"click": {
+                        "api": f"plugin/{self.__class__.__name__}/retry-fallback",
+                        "method": "post",
+                    }},
+                }],
+            })
         components.append(
             self._table_card(
                 "最近回退下载任务",
-                ["时间", "剧名", "阶段", "说明"],
+                ["时间", "剧名", "阶段", "说明", "操作"],
                 fallback_rows,
                 "还没有回退下载任务。",
             )
@@ -1345,7 +1237,7 @@ class PthdtvCloud(_PluginBase):
     def _table_card(
         title: str,
         headers: List[str],
-        rows: List[List[str]],
+        rows: List[List[Any]],
         empty_text: str,
     ) -> Dict[str, Any]:
         """构造一个带空状态提示的表格卡片。"""
@@ -1381,7 +1273,12 @@ class PthdtvCloud(_PluginBase):
                                         {
                                             "component": "tr",
                                             "content": [
-                                                {"component": "td", "text": cell} for cell in row
+                                                (
+                                                    {"component": "td", "text": str(cell)}
+                                                    if not isinstance(cell, dict)
+                                                    else {"component": "td", "content": [cell]}
+                                                )
+                                                for cell in row
                                             ],
                                         }
                                         for row in rows
@@ -1402,7 +1299,7 @@ class PthdtvCloud(_PluginBase):
         with self._url_cache_lock:
             self._signed_urls_by_hash.clear()
             self._signed_urls_by_tid.clear()
-        logger.info("高清剧集网（云盘版）插件已停止并释放会话")
+        self._log_info("高清剧集网（云盘版）插件已停止并释放会话", level="standard")
 
     # ------------------------------------------------------------------
     # 宿主搜索来源模块
@@ -1445,7 +1342,7 @@ class PthdtvCloud(_PluginBase):
                 cached = self._search_cache.get(cache_key)
                 if cached and time.monotonic() - cached[0] < self._cache_ttl:
                     return list(cached[1])
-            logger.info(f"高清剧集网（云盘版）开始搜索：关键词={kw}，类型={_media_type_value(mtype) or '未知'}，页码={page_num}")
+            self._log_info(f"高清剧集网（云盘版）开始搜索：关键词={kw}，类型={_media_type_value(mtype) or '未知'}，页码={page_num}", level="standard")
             try:
                 results = self._do_search(kw, mtype, page_num)
             except BtSiteError as exc:
@@ -1506,7 +1403,7 @@ class PthdtvCloud(_PluginBase):
         if cloud_result.get("ok"):
             detail = str(cloud_result.get("detail") or "文件已移动到待整理目录")
             self._record_cloud_outcome("success", title, detail)
-            logger.info(f"【{self.plugin_name}】云收藏成功：{title}，{detail}")
+            self._log_info(f"【{self.plugin_name}】云收藏成功：{title}，{detail}", level="simple")
             # MP v3.3.9 只把带非空 hash 的结果视为受理成功。返回种子的真实 info_hash，
             # 让 MP 生成下载历史并停止尝试同集的其它候选；首项为 None 表示未提交本地下载器。
             download_hash = (meta.info_hash if meta else "") or self._content_info_hash(content)
@@ -1626,7 +1523,7 @@ class PthdtvCloud(_PluginBase):
                 if not any(target.iterdir()):
                     target.rmdir()
         except Exception as exc:
-            logger.debug(f"【{self.plugin_name}】清理空回退任务目录失败：{type(exc).__name__}: {exc}")
+            self._log_debug(f"【{self.plugin_name}】清理空回退任务目录失败：{type(exc).__name__}: {exc}")
 
     def _load_fallback_tasks(self) -> List[Dict[str, Any]]:
         """读取插件持久化的回退任务列表。"""
@@ -1666,7 +1563,7 @@ class PthdtvCloud(_PluginBase):
             try:
                 self.save_data("fallback_tasks", kept)
             except Exception as exc:
-                logger.debug(f"【{self.plugin_name}】保存回退任务失败：{type(exc).__name__}: {exc}")
+                self._log_debug(f"【{self.plugin_name}】保存回退任务失败：{type(exc).__name__}: {exc}")
 
     def _upsert_fallback_task(self, record: Dict[str, Any]) -> None:
         """新增或替换同 hash 的回退任务记录。"""
@@ -1803,10 +1700,11 @@ class PthdtvCloud(_PluginBase):
                     self._upsert_fallback_task(record)
                     detail = f"{fallback_name}：{self._safe_error(message)}；下载目录 {task_dir}"
                     self._record_fallback(title, detail, ok=True)
-                    logger.info(
+                    self._log_info(
                         f"【{self.plugin_name}】已通过回退下载器 {fallback_name} 提交下载：{str(torrent_hash)[:12]}，"
                         f"目标集数={sorted(effective_episodes) if effective_episodes else '整包'}，"
-                        f"下载目录 {task_dir}，{self._safe_error(message)}"
+                        f"下载目录 {task_dir}，{self._safe_error(message)}",
+                        level="simple",
                     )
                     return (
                         None,
@@ -2075,8 +1973,9 @@ class PthdtvCloud(_PluginBase):
                 "fallback_uploaded",
                 f"已上传 {len(uploaded)} 个文件到待整理目录：{remote_root}",
             )
-            logger.info(
-                f"【{self.plugin_name}】回退上传成功：{title}，{len(uploaded)} 个文件已上传并移动到 {remote_root}，准备清理 qB 任务"
+            self._log_info(
+                f"【{self.plugin_name}】回退上传成功：{title}，{len(uploaded)} 个文件已上传并移动到 {remote_root}，准备清理 qB 任务",
+                level="standard",
             )
             latest = self._get_fallback_task(hash_value) or dict(task, status="cleanup_pending")
             self._finalize_fallback_cleanup(latest, module)
@@ -2151,7 +2050,7 @@ class PthdtvCloud(_PluginBase):
             return
         self._update_fallback_task(hash_value, status="done", last_error="")
         self._record_fallback_event(title, "fallback_cleaned", "已上传待整理目录并清理 qB 任务与本地下载文件")
-        logger.info(f"【{self.plugin_name}】回退任务已完成：{title}，已清理 qB 任务与本地下载文件")
+        self._log_info(f"【{self.plugin_name}】回退任务已完成：{title}，已清理 qB 任务与本地下载文件", level="simple")
 
     def _prepare_openlist_root(self, client: Any, path: str, label: str) -> None:
         """确保 OpenList 根目录存在。"""
@@ -2907,9 +2806,10 @@ class PthdtvCloud(_PluginBase):
                     f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
                 )
         if removed:
-            logger.info(
+            self._log_info(
                 f"【{self.plugin_name}】已清理待整理目录残留："
-                + "、".join(removed[:10])
+                + "、".join(removed[:10]),
+                level="standard",
             )
         return removed
 
@@ -3058,7 +2958,7 @@ class PthdtvCloud(_PluginBase):
         target_path = self._extract_transfer_target_path(event)
         tasks = self._resolve_smartstrm_tasks(target_path)
         if not tasks:
-            logger.debug(
+            self._log_debug(
                 f"【{self.plugin_name}】整理目标路径未匹配 SmartStrm 任务映射，跳过通知：{target_path or '未知'}"
             )
             return
@@ -3098,7 +2998,7 @@ class PthdtvCloud(_PluginBase):
                     f"（延迟 {self._smartstrm_delay_seconds} 秒，防抖 {self._smartstrm_debounce_seconds} 秒）"
                 )
                 self._record_smartstrm_event(title, "smartstrm_notified", detail)
-                logger.info(f"【{self.plugin_name}】{detail}，目标：{target_path or source_path}")
+                self._log_info(f"【{self.plugin_name}】{detail}，目标：{target_path or source_path}", level="standard")
             else:
                 detail = f"通知 SmartStrm 任务 {task} 失败：{last_error or '未知错误'}"
                 self._record_smartstrm_event(title, "smartstrm_failed", detail)
@@ -3169,12 +3069,12 @@ class PthdtvCloud(_PluginBase):
             return
         if not delete:
             self._record_cleanup("kept", temp_dir, "")
-            logger.info(f"【{self.plugin_name}】{phase}后按删除策略 {self._delete_policy} 保留临时子目录：{temp_dir}")
+            self._log_info(f"【{self.plugin_name}】{phase}后按删除策略 {self._delete_policy} 保留临时子目录：{temp_dir}", level="standard")
             return
         try:
             client.remove(self._cloud_temp_dir, [str(task_name)])
             self._record_cleanup("deleted", temp_dir, "")
-            logger.info(f"【{self.plugin_name}】{phase}后按删除策略 {self._delete_policy} 清理临时子目录：{temp_dir}")
+            self._log_info(f"【{self.plugin_name}】{phase}后按删除策略 {self._delete_policy} 清理临时子目录：{temp_dir}", level="standard")
         except Exception as exc:
             reason = self._safe_error(getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
             self._record_cleanup("error", temp_dir, reason)
@@ -3390,7 +3290,7 @@ class PthdtvCloud(_PluginBase):
                 if not task_desc and self._smartstrm_task_name:
                     task_desc.append(f"默认任务={'/'.join(self._split_smartstrm_task_names(self._smartstrm_task_name))}")
                 smartstrm_message = f"、SmartStrm 联动已配置（{'；'.join(task_desc)}）"
-            logger.info("高清剧集网（云盘版）连接测试成功")
+            self._log_info("高清剧集网（云盘版）连接测试成功", level="standard")
             return schemas.Response(
                 success=True,
                 message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}{smartstrm_message}",
@@ -3410,30 +3310,40 @@ class PthdtvCloud(_PluginBase):
                 except Exception:
                     pass
 
-    def retry_failed_fallbacks(self) -> schemas.Response:
-        """将本地文件仍存在的失败回退任务重置为待处理，便于升级后重试。"""
+    def _fallback_local_files_exist(self, task: Dict[str, Any]) -> bool:
+        """判断回退任务本地下载目录是否仍存在可上传文件。"""
+        try:
+            base = Path(str(self._qb_download_dir or "")).resolve()
+            target = Path(str(task.get("task_dir") or "")).resolve()
+            target.relative_to(base)
+            if target == base or not self._is_safe_task_name(target.name) or not target.is_dir():
+                return False
+            return any(path.is_file() for path in target.rglob("*"))
+        except Exception:
+            return False
+
+    def retry_failed_fallbacks(self, payload: Optional[dict] = Body(default=None)) -> schemas.Response:
+        """将本地文件仍存在的失败回退任务重置为待处理；可指定 hash 单个重试。"""
         if not self._enabled or not self._fallback_downloader:
             return schemas.Response(success=False, message="插件未启用或未配置回退下载器")
+        target_hash = ""
+        if isinstance(payload, dict):
+            target_hash = str(payload.get("hash") or payload.get("hash_value") or payload.get("task_hash") or "").strip()
         tasks = self._load_fallback_tasks()
         retried: List[str] = []
         skipped = 0
+        matched_target = False
         with _FALLBACK_STORE_LOCK:
             for task in tasks:
+                hash_value = str(task.get("hash") or "")
+                if target_hash and hash_value != target_hash:
+                    continue
                 if str(task.get("status") or "") != "failed":
                     continue
-                task_dir = Path(str(task.get("task_dir") or ""))
-                task_dir_exists = False
-                try:
-                    base = Path(str(self._qb_download_dir or "")).resolve()
-                    target = task_dir.resolve()
-                    target.relative_to(base)
-                    task_dir_exists = target.is_dir() and any(target.rglob("*"))
-                except Exception:
-                    task_dir_exists = False
-                if not task_dir_exists:
+                matched_target = True
+                if not self._fallback_local_files_exist(task):
                     skipped += 1
                     continue
-                hash_value = str(task.get("hash") or "")
                 task.update({
                     "status": "pending",
                     "upload_attempts": 0,
@@ -3446,11 +3356,13 @@ class PthdtvCloud(_PluginBase):
             if retried:
                 self._save_fallback_tasks(tasks)
         if retried:
-            logger.info(f"【{self.plugin_name}】已重置失败回退任务待重试：{'、'.join(retried)}")
+            self._log_info(f"【{self.plugin_name}】已重置失败回退任务待重试：{'、'.join(retried)}", level="simple")
             message = f"已重置 {len(retried)} 个失败回退任务，将由定时服务重新检查并上传"
             if skipped:
                 message += f"；另有 {skipped} 个本地文件已不存在，未重置"
             return schemas.Response(success=True, message=message)
+        if target_hash and not matched_target:
+            return schemas.Response(success=False, message=f"未找到可重试的失败任务：{target_hash[:12]}")
         message = "没有可重试的失败回退任务"
         if skipped:
             message += f"（{skipped} 个任务本地文件已不存在）"
@@ -3568,7 +3480,7 @@ class PthdtvCloud(_PluginBase):
                     episode_text = str(episodes)[:40]
             self._record_download(title, episode_text, hash_value[:12])
         except Exception as exc:
-            logger.debug(f"【{self.plugin_name}】记录下载统计失败：{type(exc).__name__}: {exc}")
+            self._log_debug(f"【{self.plugin_name}】记录下载统计失败：{type(exc).__name__}: {exc}")
 
     @staticmethod
     def _default_stats() -> Dict[str, Any]:
@@ -3632,7 +3544,7 @@ class PthdtvCloud(_PluginBase):
         try:
             self.save_data("stats", self._stats)
         except Exception as exc:
-            logger.debug(f"【{self.plugin_name}】保存统计失败：{type(exc).__name__}: {exc}")
+            self._log_debug(f"【{self.plugin_name}】保存统计失败：{type(exc).__name__}: {exc}")
 
     def _record_search(self, keyword: str, result_count: int) -> None:
         """记录一次成功搜索。"""
@@ -3838,6 +3750,17 @@ class PthdtvCloud(_PluginBase):
         secrets = [item for item in (self._password, self._username) if item]
         return redact_text(text, secrets)
 
+    def _log_info(self, message: str, *, level: str = "simple") -> None:
+        """按日志等级输出 INFO：simple/standard/debug 由低到高。"""
+        required = LOG_LEVEL_RANK.get(str(level or "simple"), 1)
+        if int(getattr(self, "_log_rank", 1) or 1) >= required:
+            logger.info(message)
+
+    def _log_debug(self, message: str) -> None:
+        """仅在调试日志等级下输出 DEBUG 级别信息。"""
+        if str(getattr(self, "_log_level", DEFAULT_LOG_LEVEL) or DEFAULT_LOG_LEVEL) == "debug":
+            logger.debug(message)
+
     def _reset_client(self) -> None:
         """关闭并丢弃当前 HTTP 客户端。"""
         with self._client_lock:
@@ -3979,7 +3902,7 @@ class PthdtvCloud(_PluginBase):
                 try:
                     thread = client.get_thread(tid)
                 except BtSiteError as exc:
-                    logger.debug(f"【{self.plugin_name}】读取帖子 {tid} 失败：{self._safe_error(exc.message)}")
+                    self._log_debug(f"【{self.plugin_name}】读取帖子 {tid} 失败：{self._safe_error(exc.message)}")
                     continue
                 thread_title = str(thread.get("title") or "").strip()
                 if thread_title and (not title or len(thread_title) > len(title) or not quality_ok):
@@ -4018,7 +3941,7 @@ class PthdtvCloud(_PluginBase):
                         if parts:
                             description = " · ".join(parts)
                     except (BtSiteError, BencodeError) as exc:
-                        logger.debug(f"【{self.plugin_name}】补充解析种子 {tid} 失败：{self._safe_error(exc)}")
+                        self._log_debug(f"【{self.plugin_name}】补充解析种子 {tid} 失败：{self._safe_error(exc)}")
             if not enclosure:
                 if not lazy_mode:
                     continue
@@ -4061,9 +3984,10 @@ class PthdtvCloud(_PluginBase):
         )
         self._last_search_count = len(torrents)
         self._record_search(keyword, len(torrents))
-        logger.info(
+        self._log_info(
             f"高清剧集网（云盘版）搜索完成：关键词={keyword}，返回 {len(torrents)} 条资源"
-            f"（帖子页补充识别 {fallback_count} 条）"
+            f"（帖子页补充识别 {fallback_count} 条）",
+            level="standard",
         )
         return torrents
 

@@ -568,7 +568,7 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_pending_dir": "",
         "offline_tool": "GuangYaPan",
         "delete_policy": "delete_on_upload_succeed",
-        "cloud_timeout_seconds": 30,
+        "cloud_timeout_seconds": 60,
         "cloud_poll_seconds": 5,
         "fallback_downloader": "",
         "qb_download_dir": "",
@@ -578,6 +578,9 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "smartstrm_path_map": "",
         "smartstrm_delay_seconds": 0,
         "smartstrm_debounce_seconds": 60,
+        "delete_policy": "delete_on_upload_succeed",
+        "keep_failed_cloud_temp": False,
+        "log_level": "simple",
     }
     # 只把 type=alist 的实例放入选项
     assert helper.get_storagies()[0].type == "alist"
@@ -605,6 +608,8 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "smartstrm_path_map": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影, 电影2",
         "smartstrm_delay_seconds": 99999,
         "smartstrm_debounce_seconds": -1,
+        "keep_failed_cloud_temp": True,
+        "log_level": "debug",
         "openlist_storage": " alist-1 ",
     })
     assert plugin.get_state() is True
@@ -623,6 +628,10 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
     assert plugin._smartstrm_task_name == "电视剧"
     assert plugin._smartstrm_delay_seconds == 3600
     assert plugin._smartstrm_debounce_seconds == 0
+    assert plugin._keep_failed_cloud_temp is True
+    assert plugin._delete_policy == "delete_on_upload_succeed"
+    assert plugin._log_level == "debug"
+    assert plugin._log_rank == 3
     assert plugin._smartstrm_path_map_entries == [
         ("/光鸭/strm/电视", ["电视剧"]),
         ("/光鸭/strm/电影", ["电影", "电影2"]),
@@ -2156,3 +2165,108 @@ def test_openlist_client_multipart_disabled_falls_back_to_single_put(monkeypatch
     client = OpenListClient("http://openlist.example:5244", token="secret", http_client=FakeHTTP(handler))
     assert client.upload_file(local, "/cloud/temp/small.bin") is None
     assert calls == [("POST", "/api/fs/multipart/init"), ("PUT", "/api/fs/put")]
+
+
+def test_retry_single_failed_fallback_and_page_action_button(monkeypatch, tmp_path):
+    plugin = _make_plugin(
+        monkeypatch,
+        {"fallback_downloader": "qb", "qb_download_dir": str(tmp_path / "qb")},
+        fake_client=FakeOpenListClient(),
+    )
+    all_dir = tmp_path / "qb" / "pthdtv-1-deadbeef"
+    all_dir.mkdir(parents=True)
+    (all_dir / "Show.S01E11.mkv").write_bytes(b"video")
+    plugin._upsert_fallback_task({
+        "hash": "hash-one",
+        "title": "心诉",
+        "task_name": "pthdtv-1-deadbeef",
+        "task_dir": str(all_dir),
+        "status": "failed",
+        "upload_attempts": 3,
+        "last_error": "HTTP 504",
+        "created_at": time.time(),
+    })
+    plugin._upsert_fallback_task({
+        "hash": "hash-two",
+        "title": "另一任务",
+        "task_name": "pthdtv-2-deadbeef",
+        "task_dir": str(tmp_path / "qb" / "pthdtv-2-deadbeef"),
+        "status": "failed",
+        "upload_attempts": 3,
+        "last_error": "HTTP 504",
+        "created_at": time.time(),
+    })
+    # 只重试指定 hash，其他失败任务不变
+    response = plugin.retry_failed_fallbacks({"hash": "hash-one"})
+    assert response.success is True
+    assert plugin._get_fallback_task("hash-one")["status"] == "pending"
+    assert plugin._get_fallback_task("hash-two")["status"] == "failed"
+    response2 = plugin.retry_failed_fallbacks({"hash": "hash-not-found"})
+    assert response2.success is False and "未找到" in response2.message
+
+    # 数据页为可恢复失败任务生成重试按钮事件，且调用带 hash 参数
+    plugin._upsert_fallback_task({
+        "hash": "hash-three",
+        "title": "可恢复任务",
+        "task_name": "pthdtv-3-deadbeef",
+        "task_dir": str(all_dir),
+        "status": "failed",
+        "upload_attempts": 3,
+        "last_error": "HTTP 504",
+        "created_at": time.time(),
+    })
+    page = plugin.get_page()
+    text = json.dumps(page, ensure_ascii=False)
+    assert "重试上传" in text
+    assert "plugin/PthdtvCloud/retry-fallback" in text
+    assert '"hash": "hash-three"' in text or '"hash":"hash-three"' in text
+
+
+def test_config_form_has_dynamic_selectors_advanced_panel_and_log_level(monkeypatch):
+    # 模拟 OpenList 工具与目录读取
+    plugin = _make_plugin(
+        monkeypatch,
+        {"keep_failed_cloud_temp": False, "log_level": "simple"},
+        fake_client=FakeOpenListClient(),
+    )
+    plugin._openlist_storage = "alist-1"
+    plugin._cloud_temp_dir = "/cloud/temp"
+    plugin._cloud_pending_dir = "/cloud/pending"
+    plugin._offline_tool = "GuangYaPan"
+    plugin._resolve_openlist_storage = lambda: {"url": "http://x", "token": "t", "username": "", "password": ""}
+    fake_client = FakeOpenListClient()
+    fake_client.offline_tools = ["GuangYaPan", "aria2"]
+    fake_client.files = {
+        "/": [{"name": "cloud", "is_dir": True, "size": 0}],
+        "/cloud": [{"name": "temp", "is_dir": True, "size": 0}, {"name": "pending", "is_dir": True, "size": 0}],
+    }
+    plugin._create_openlist_client = lambda storage: fake_client
+    monkeypatch.setattr(plugin, "_form_openlist_client", lambda timeout=2.0: fake_client)
+    forms, defaults = plugin.get_form()
+    text = json.dumps(forms, ensure_ascii=False)
+    assert "VExpansionPanels" in text and "高级设置" in text
+    assert '"component": "VCombobox"' in text
+    assert '"model": "offline_tool"' in text and "aria2" in text
+    assert '"model": "cloud_temp_dir"' in text and "/cloud/temp" in text
+    assert '"model": "log_level"' in text and "精简" in text
+    assert "删除策略" not in text or "keep_failed_cloud_temp" in text
+    assert defaults["log_level"] == "simple"
+    assert defaults["keep_failed_cloud_temp"] is False
+    assert defaults["cloud_timeout_seconds"] == 60
+
+
+def test_log_level_switch_gates_info_and_debug(monkeypatch):
+    records = {"info": [], "debug": []}
+    monkeypatch.setattr(pthdtvcloud_mod.logger, "info", lambda message: records["info"].append(message))
+    monkeypatch.setattr(pthdtvcloud_mod.logger, "debug", lambda message: records["debug"].append(message))
+    plugin = _make_plugin(monkeypatch, {"log_level": "simple"}, fake_client=FakeOpenListClient())
+    plugin._log_info("simple-line", level="simple")
+    plugin._log_info("standard-line", level="standard")
+    plugin._log_debug("debug-line")
+    assert len(records["info"]) == 1 and records["debug"] == []
+    plugin.init_plugin({"enabled": True, "log_level": "debug"})
+    records["info"].clear()
+    plugin._log_info("standard-line", level="standard")
+    plugin._log_debug("debug-line")
+    assert len(records["info"]) == 1
+    assert records["debug"] == ["debug-line"]
