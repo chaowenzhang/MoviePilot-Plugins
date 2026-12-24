@@ -188,7 +188,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -390,7 +390,7 @@ class PthdtvCloud(_PluginBase):
                                         "props": {
                                             "model": "callback_base_url",
                                             "label": "回调基础地址（可选）",
-                                            "hint": "供 OpenList 拉取插件签名种子地址；留空优先使用 APP_DOMAIN。OpenList 需能访问该地址，否则自动降级为 magnet。",
+                                            "hint": "供宿主/旧地址兼容拉取插件签名种子；云收藏优先使用 magnet。留空优先使用 APP_DOMAIN。",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -1518,7 +1518,7 @@ class PthdtvCloud(_PluginBase):
             is_http = str(url).lower().startswith(("http://", "https://"))
             if has_next and is_http and result.get("retryable"):
                 logger.warning(
-                    f"【{self.plugin_name}】签名取种地址云添加失败，降级使用 magnet 重试：{self._safe_error(result.get('reason'))}"
+                    f"【{self.plugin_name}】云添加失败，降级使用下一个地址重试：{self._safe_error(result.get('reason'))}"
                 )
                 continue
             break
@@ -1978,14 +1978,20 @@ class PthdtvCloud(_PluginBase):
             return []
 
     def _resolve_offline_urls(self, content: Any, meta: Optional[TorrentMeta]) -> List[str]:
-        """构造传给 OpenList 的 URL 候选列表：可达的公开签名取种 URL 优先，其次 magnet。"""
+        """构造传给 OpenList 的 URL 候选列表。
+
+        光鸭的离线下载对 HTTP 种子地址会按普通文件下载（落地 .torrent 而不是解析出
+        媒体文件），因此优先直接提交 magnet；仅在无法解析 magnet 时退回签名取种地址。
+        """
         urls: List[str] = []
+        magnet = self._magnet_from_content(content, meta)
+        if magnet:
+            urls.append(magnet)
+        if urls:
+            return urls
         signed_url = self._signed_url_for_content(content, meta)
         if signed_url and self._url_reachable_for_openlist(signed_url):
             urls.append(signed_url)
-        magnet = self._magnet_from_content(content, meta)
-        if magnet and magnet not in urls:
-            urls.append(magnet)
         return urls
 
     def _signed_url_for_content(self, content: Any, meta: Optional[TorrentMeta]) -> str:

@@ -775,47 +775,26 @@ def test_cloud_success_payload_move_cleanup_and_no_fallback(monkeypatch):
     assert plugin._stats["recent_cloud"][0]["status"] == "success"
 
 
-def test_signed_url_priority_magnet_degrade_and_retry(monkeypatch):
-    # 1) 公开签名地址可达时优先使用，成功后不再使用 magnet
+def test_cloud_add_prefers_magnet_with_cached_signed_url(monkeypatch):
+    """光鸭会把 HTTP 种子地址当普通文件下载，云收藏应优先直接提交 magnet。"""
     fake_client = FakeOpenListClient()
     fake_client.task_responses = [{"state": 2, "status": "[GuangYaPan]: completed"}]
     plugin = _make_plugin(monkeypatch, fake_client=fake_client)
-    content = _torrent_bytes(size=1024)
+    content = _torrent_bytes(size=2048)
     meta = parse_torrent_bytes(content)
-    signed_url = "https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent?tid=1&exp=1&token=sig"
+    signed_url = "https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent/1.torrent?exp=1&token=sig"
     plugin._cache_signed_url(tid="1", info_hash=meta.info_hash, url=signed_url)
     result = plugin.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin))
     assert result and result[1] is not None
-    assert fake_client.add_calls[0]["urls"] == [signed_url]
-
-    # 2) 回调基础地址是回环地址时签名 URL 不可供 OpenList 使用，自动降级 magnet
-    loopback_client = FakeOpenListClient()
-    loopback_client.task_responses = [{"state": 2, "status": "completed"}]
-    plugin2 = _make_plugin(
-        monkeypatch,
-        {"callback_base_url": "http://127.0.0.1:3001"},
-        fake_client=loopback_client,
-    )
-    result2 = plugin2.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin2))
-    assert result2 and result2[1] is not None
-    assert loopback_client.add_calls[0]["urls"][0].startswith("magnet:?")
-
-    # 3) 签名 URL 添加失败时降级 magnet 重试并成功
-    retry_client = FakeOpenListClient()
-    retry_client.add_side_effects = [OpenListError("resolve offline resource failed"), None]
-    retry_client.task_responses = [{"state": 2, "status": "completed"}]
-    plugin3 = _make_plugin(monkeypatch, fake_client=retry_client)
-    plugin3._cache_signed_url(info_hash=meta.info_hash, url="https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent?tid=1")
-    result3 = plugin3.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin3))
-    assert result3 and result3[1] is not None
-    assert len(retry_client.add_calls) == 2
-    assert retry_client.add_calls[0]["urls"][0].startswith("https://mp.example.test/")
-    assert retry_client.add_calls[1]["urls"][0].startswith("magnet:?")
-    assert plugin3._stats["cloud_success"] == 1
+    assert len(fake_client.add_calls) == 1
+    urls = fake_client.add_calls[0]["urls"]
+    assert len(urls) == 1 and urls[0].startswith("magnet:?")
+    assert f"btih:{meta.info_hash}" in urls[0]
+    assert signed_url not in urls
 
 
-def test_torrent_only_landing_degrades_to_magnet(monkeypatch):
-    """签名地址只落地种子文件时不能算成功，应清理并按候选顺序降级 magnet。"""
+def test_torrent_only_landing_degrades_to_next_candidate(monkeypatch):
+    """即使候选地址只落地种子文件，也不能算成功，应按候选顺序降级重试。"""
     client = FakeOpenListClient()
     client.temp_trees = [{"torrent": 512}, {"Show.S01E01.mkv": 2048}]
     client.task_responses = [
@@ -826,17 +805,14 @@ def test_torrent_only_landing_degrades_to_magnet(monkeypatch):
     content = _torrent_bytes(size=1024)
     meta = parse_torrent_bytes(content)
     signed_url = "https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent/1.torrent?exp=1&token=sig"
-    plugin._cache_signed_url(info_hash=meta.info_hash, url=signed_url)
-    result = plugin.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin))
-    assert result and result[1] == meta.info_hash
-    assert "云收藏成功" in result[3]
+    magnet = plugin._magnet_from_content(content, meta)
+    result = plugin._run_offline_candidates(client, [signed_url, magnet])
+    assert result and result.get("ok") is True
     assert len(client.add_calls) == 2
     assert client.add_calls[0]["urls"] == [signed_url]
-    assert client.add_calls[1]["urls"][0].startswith("magnet:?")
+    assert client.add_calls[1]["urls"] == [magnet]
     assert client.cancel_calls and client.cancel_calls[0]["tid"] == "task-1"
     assert len(client.move_calls) == 1
-    assert plugin._stats["cloud_success"] == 1
-    assert plugin._stats["cloud_failed"] == 0
 
 
 def test_polling_failure_timeout_partial_and_query_exception(monkeypatch):

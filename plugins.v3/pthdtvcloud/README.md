@@ -10,7 +10,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 - OpenList **v4.2.10+**，并已配置好光鸭驱动与名为 `GuangYaPan` 的离线下载工具（`offline_tool` 默认 `GuangYaPan`）。
 - MoviePilot「设置 → 存储」中已配置一个 **`type=alist`** 的 OpenList 存储实例；插件只接受 `type=alist`（不接受 `alistgo` 等其他类型）。
 - 插件运行时通过 MoviePilot 公开 SDK `app.sdk.services.StorageHelper` 实时读取该存储实例的最新 `config`（`url`、`token` 或 `username`/`password`），不会把凭据重复保存到插件配置，也不缓存过期凭据。日志和异常中的 token、账号密码、带敏感参数的 URL 会脱敏。
-- OpenList 需要能访问 MoviePilot 的公开签名取种地址（配置 `callback_base_url` 或 MoviePilot 的 `APP_DOMAIN` 且网络可达）；OpenList 取不到签名地址时会自动降级为从种子 `info_hash` 与 `trackers` 组装的 magnet。
+- 云收藏优先直接把磁力链接（由种子 `info_hash`、名称与 `trackers` 组装）提交给 OpenList/光鸭；光鸭会按 BT 任务解析出真实媒体文件。签名取种地址主要用于 MoviePilot 宿主拉取种子附件（可配置 `callback_base_url` 或使用可访问的 `APP_DOMAIN`）。
 
 ## MoviePilot 两套目录设置
 
@@ -33,7 +33,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | --- | --- | --- |
 | `enabled` | 启用插件并参与搜索/下载 | 关闭 |
 | `base_url` | 高清剧集网站点地址 | 内置站点地址 |
-| `callback_base_url` | 可选，OpenList 拉取插件签名取种地址的基础地址；留空优先使用 `APP_DOMAIN`，再退化到本机回环端口 | 空 |
+| `callback_base_url` | 可选，插件签名取种地址的基础地址（宿主/旧地址兼容使用，云收藏优先使用 magnet）；留空优先使用 `APP_DOMAIN`，再退化到本机回环端口 | 空 |
 | `username` / `password` | 高清剧集网站点账号密码（与云盘 OpenList 凭据无关） | 空 |
 | `min_interval` | 站点请求最小间隔（秒） | `0.3` |
 | `cache_ttl` | 搜索缓存（秒） | `300` |
@@ -108,7 +108,7 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 | 测试连接提示认证失败 | 检查该存储实例的 `url`（可带 `/dav`，插件会自动规范化为 API 根）、token 或用户名密码是否有效；插件不保存凭据副本 |
 | 测试连接提示工具不可用 | 确认 OpenList v4.2.10+、光鸭存储与 `GuangYaPan` 离线下载工具已配置；非光鸭存储需配置 GuangYaPan 临时目录 |
 | 云收藏失败/超时 | 查看插件日志与数据页最近记录；确认 OpenList 可访问 `callback_base_url`/`APP_DOMAIN`；必要时检查光鸭解析失败日志并确认 magnet 是否可用 |
-| 落地项名为 `torrent`/只有 `.torrent` 文件 | 光鸭未把签名取种地址识别为种子；v1.0.3 起签名地址以 `.torrent` 结尾，若仍只落地种子文件会判失败并自动降级 magnet 重试；同时清理待整理目录里残留的 `torrent` 文件 |
+| 落地项名为 `torrent`/只有 `.torrent` 文件 | 光鸭把 HTTP 种子地址当普通文件下载了；v1.0.4 起云收藏优先提交 magnet 不再产生该文件，校验发现只落地种子时也会判失败并重试；请清理待整理目录里历史残留的 `torrent` 文件 |
 | 移动到待整理目录失败并提示同名项 | 待整理目录存在同名文件/目录，插件为防覆盖已终止；处理同名项后重试 |
 | 文件已在待整理目录但 MoviePilot 不整理 | 检查待整理目录是否在 MoviePilot 目录监控范围内、路径映射和权限 |
 | 超时/失败后希望本地下载 | 配置 `fallback_downloader`；插件会沿用原版广告附件过滤、集数推导与 `custom_words` 规则提交该下载器 |
