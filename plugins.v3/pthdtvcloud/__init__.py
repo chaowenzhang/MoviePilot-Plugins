@@ -24,7 +24,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from app import schemas
 from fastapi import Body
@@ -92,6 +92,11 @@ URL_CACHE_TTL = 3600
 MAX_URL_CACHE = 500
 TASK_NAME_RE = re.compile(r"^pthdtv-[0-9]+-[0-9a-f]{8}$")
 TASK_NAME_FALLBACK_RE = re.compile(r"^pthdtv-[A-Za-z0-9_.-]+$")
+EPISODE_KEY_RE = re.compile(r"(?i)S\d{1,3}E\d{1,4}")
+BITRATE_LABEL_PREFIX = "PTHDTV_BITRATE_"
+BITRATE_TIER_THRESHOLDS = ((4, 3500.0), (3, 2400.0), (2, 1800.0), (1, 900.0))
+CLEANUP_TV_LINKS_ROOT = "/media/strm/links/电视剧"
+CLEANUP_TV_SOURCE_ROOT = "/media/strm/source/电视剧"
 
 # 用自定义识别词把高清剧集网的广告图片/文本标记成不存在的 S99E99，
 # 让宿主的选集逻辑把它们判定为非目标文件，从而不下载。
@@ -144,6 +149,66 @@ def _parse_size_text(text: Any) -> float:
         return float(number) * SIZE_UNITS.get(unit.upper(), 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _estimate_episode_count(title: Any, description: Any = "") -> int:
+    """从标题/说明中估算资源包含的集数，用于按集估算码率。"""
+    text = f"{title or ''} {description or ''}"
+    match = re.search(r"第\s*0*(\d+)\s*[-－~～至]\s*0*(\d+)\s*集", text)
+    if match:
+        first, last = int(match.group(1)), int(match.group(2))
+        if last >= first:
+            return last - first + 1
+    match = re.search(r"(?i)S\d{1,3}\s*E(?:P)?\s*0*(\d+)\s*[-－~～]\s*E?(?:P)?\s*0*(\d+)", text)
+    if match:
+        first, last = int(match.group(1)), int(match.group(2))
+        if last >= first:
+            return last - first + 1
+    if re.search(r"第\s*0*\d+\s*集", text) or re.search(r"(?i)S\d{1,3}\s*E(?:P)?\s*0*\d+", text):
+        return 1
+    match = re.search(r"(?:全|共)\s*0*(\d+)\s*集", text)
+    if match:
+        return int(match.group(1))
+    return 0
+
+
+def _episode_bitrate_label(title: Any, description: Any, size_bytes: Any) -> str:
+    """按单集平均体积生成码率档位标签，供 MP 过滤规则优先高码率资源。"""
+    try:
+        size = float(size_bytes or 0)
+    except (TypeError, ValueError):
+        size = 0.0
+    if size <= 0:
+        return ""
+    count = _estimate_episode_count(title, description)
+    if count <= 0:
+        return ""
+    per_episode_mib = size / (1024 * 1024) / count
+    for tier, threshold in BITRATE_TIER_THRESHOLDS:
+        if per_episode_mib >= threshold:
+            return f"{BITRATE_LABEL_PREFIX}{tier}"
+    return f"{BITRATE_LABEL_PREFIX}0"
+
+
+def _episode_key_from_name(name: Any) -> str:
+    """从文件名中提取 SxxEyy 集标识，用于重复文件清理。"""
+    match = EPISODE_KEY_RE.search(str(name or ""))
+    return match.group(0).upper() if match else ""
+
+
+def _strm_cloud_target(path: Path) -> Tuple[str, str]:
+    """解析 .strm 文件指向的 OpenList 路径，返回云端目录与文件名。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return "", ""
+    parsed = urlparse(text)
+    raw_path = unquote(parsed.path if parsed.scheme else text)
+    if raw_path.startswith("/d/"):
+        raw_path = raw_path[2:]
+    if not raw_path.startswith("/"):
+        return "", ""
+    return posixpath.dirname(raw_path), posixpath.basename(raw_path)
 
 
 def _clamp_int(value: Any, minimum: int, maximum: int, default: int) -> int:
@@ -275,7 +340,7 @@ class PthdtvCloud(_PluginBase):
         "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.5.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -315,6 +380,7 @@ class PthdtvCloud(_PluginBase):
         self._smartstrm_path_map_error = ""
         self._smartstrm_delay_seconds = 0
         self._smartstrm_debounce_seconds = SMARTSTRM_DEFAULT_DEBOUNCE
+        self._cleanup_duplicates = True
 
         self._client: Optional[BtSiteClient] = None
         self._client_lock = threading.RLock()
@@ -332,6 +398,7 @@ class PthdtvCloud(_PluginBase):
         self._signed_urls_by_tid: Dict[str, Tuple[float, str]] = {}
         self._task_dir_lock = threading.RLock()
         self._active_task_dirs: set[str] = set()
+        self._cleanup_lock = threading.RLock()
         self._stats_lock = threading.RLock()
         self._stats: Dict[str, Any] = self._default_stats()
         self._log_level = DEFAULT_LOG_LEVEL
@@ -378,6 +445,7 @@ class PthdtvCloud(_PluginBase):
         )
         self._fallback_downloader = str(config.get("fallback_downloader") or "").strip()
         self._qb_download_dir = _clean_config_path(config.get("qb_download_dir"))
+        self._cleanup_duplicates = bool(config.get("cleanup_duplicates", True))
         self._smartstrm_enabled = bool(config.get("smartstrm_enabled"))
         self._smartstrm_webhook_url = str(config.get("smartstrm_webhook_url") or "").strip()
         self._smartstrm_task_name = str(config.get("smartstrm_task_name") or "").strip()
@@ -420,6 +488,7 @@ class PthdtvCloud(_PluginBase):
                 f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}，"
                 f"qB 下载目录 {self._qb_download_dir or '未配置'}，"
                 f"SmartStrm 联动{'已启用' if self._smartstrm_enabled else '未启用'}，"
+                f"洗版重复清理{'已开启' if self._cleanup_duplicates else '已关闭'}，"
                 f"日志等级 {self._log_level}",
                 level="standard",
             )
@@ -453,6 +522,14 @@ class PthdtvCloud(_PluginBase):
                 "auth": "bear",
                 "summary": "重试失败的 qB 回退上传任务",
                 "description": "把本地任务目录仍存在的失败回退任务重新置为待上传，由定时服务使用分块上传重试。",
+            },
+            {
+                "path": "/cleanup-duplicates",
+                "endpoint": self.cleanup_duplicate_files,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清理同集低码率重复文件",
+                "description": "按单集体积比较同一季目录中的重复文件，保留体积更大的版本，删除低码率源文件与云端文件并修正 STRM 链接。",
             },
             {
                 "path": "/torrent",
@@ -711,6 +788,12 @@ class PthdtvCloud(_PluginBase):
                     "persistent-hint": True,
                 })),
             ),
+            row(
+                col(12, field("VSwitch", "cleanup_duplicates", "洗版后清理同集低码率重复文件", **{
+                    "hint": "整理完成后扫描同一集的新旧文件，保留单集体积（码率）更大的版本，自动删除低码率重复文件和对应云端文件，并修正 STRM 链接。",
+                    "persistent-hint": True,
+                })),
+            ),
         ]
         advanced_content = [
             row(
@@ -797,6 +880,7 @@ class PthdtvCloud(_PluginBase):
             "cloud_poll_seconds": 5,
             "fallback_downloader": "",
             "qb_download_dir": "",
+            "cleanup_duplicates": True,
             "smartstrm_enabled": False,
             "smartstrm_webhook_url": "",
             "smartstrm_task_name": "",
@@ -855,6 +939,7 @@ class PthdtvCloud(_PluginBase):
             f"回退下载器：{self._fallback_downloader or '未配置'}；"
             f"qB 下载目录：{self._qb_download_dir or '未配置'}；"
             f"SmartStrm 联动：{'已启用' if self._smartstrm_enabled else '未启用'}；"
+            f"洗版重复清理：{'已开启' if self._cleanup_duplicates else '已关闭'}；"
             f"日志等级：{self._log_level}；"
             f"最近搜索：{stats.get('last_search_at') or '暂无'}。"
         )
@@ -3004,6 +3089,233 @@ class PthdtvCloud(_PluginBase):
                 self._record_smartstrm_event(title, "smartstrm_failed", detail)
                 logger.warning(f"【{self.plugin_name}】{detail}")
 
+    @classmethod
+    def _season_paths_for_cleanup(cls, path_text: Any) -> List[Tuple[Path, Path]]:
+        """把整理目标路径解析为 (links 季目录, source 季目录) 列表。"""
+        raw = _clean_config_path(path_text)
+        if not raw:
+            return []
+        path = Path(raw)
+        season_dirs: List[Path] = []
+        if path.suffix.lower() == ".strm" or (path.exists() and path.is_file()):
+            season_dirs = [path.parent]
+        elif path.exists() and path.is_dir():
+            if re.match(r"(?i)^season\s*\d+$", path.name):
+                season_dirs = [path]
+            else:
+                try:
+                    subs = sorted(
+                        child for child in path.iterdir()
+                        if child.is_dir() and re.match(r"(?i)^season\s*\d+$", child.name)
+                    )
+                except OSError:
+                    subs = []
+                season_dirs = subs or [path]
+        else:
+            return []
+        pairs: List[Tuple[Path, Path]] = []
+        for first in season_dirs:
+            text = str(first)
+            if "/links/" in text:
+                links_dir = first
+                source_dir = Path(text.replace("/links/", "/source/", 1))
+            elif "/source/" in text:
+                source_dir = first
+                links_dir = Path(text.replace("/source/", "/links/", 1))
+            else:
+                continue
+            if links_dir.is_dir() and source_dir.is_dir():
+                pairs.append((links_dir, source_dir))
+        return pairs
+
+    def _cleanup_duplicate_pair(
+        self,
+        links_dir: Path,
+        source_dir: Path,
+        client: Any,
+    ) -> Tuple[int, int]:
+        """清理一对 links/source 季目录中的同集重复文件，返回删除源文件数与云端文件数。"""
+        groups: Dict[str, List[Path]] = {}
+        try:
+            source_files = [item for item in source_dir.iterdir() if item.is_file() and item.suffix.lower() == ".strm"]
+        except OSError:
+            return 0, 0
+        for item in source_files:
+            key = _episode_key_from_name(item.name)
+            if key:
+                groups.setdefault(key, []).append(item)
+        removed_sources = 0
+        removed_clouds = 0
+        listing_cache: Dict[str, Dict[str, int]] = {}
+
+        def cloud_size(cloud_dir: str, cloud_name: str) -> int:
+            if cloud_dir not in listing_cache:
+                try:
+                    items = client.fs_list(cloud_dir, refresh=True, missing_ok=True) or []
+                except Exception as exc:
+                    logger.warning(
+                        f"【{self.plugin_name}】清理重复文件读取云端目录失败：{self._safe_error(exc)}"
+                    )
+                    items = []
+                sizes: Dict[str, int] = {}
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        try:
+                            sizes[name] = int(item.get("size") or 0)
+                        except (TypeError, ValueError):
+                            sizes[name] = 0
+                listing_cache[cloud_dir] = sizes
+            return listing_cache[cloud_dir].get(cloud_name, 0)
+
+        for key, files in groups.items():
+            if len(files) < 2:
+                continue
+            entries: List[Dict[str, Any]] = []
+            for source_file in files:
+                cloud_dir, cloud_name = _strm_cloud_target(source_file)
+                if not cloud_dir or not cloud_name:
+                    continue
+                try:
+                    content = source_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    mtime = source_file.stat().st_mtime
+                except OSError:
+                    continue
+                size = cloud_size(cloud_dir, cloud_name)
+                if size <= 0:
+                    continue
+                entries.append({
+                    "path": source_file,
+                    "cloud_dir": cloud_dir,
+                    "cloud_name": cloud_name,
+                    "size": size,
+                    "mtime": mtime,
+                    "content": content,
+                })
+            if len(entries) < 2:
+                continue
+            keeper = max(entries, key=lambda item: (item["size"], item["mtime"], str(item["path"])))
+            losers = [item for item in entries if item is not keeper]
+            keeper_content = keeper["content"]
+
+            try:
+                link_files = [
+                    item for item in links_dir.iterdir()
+                    if item.is_file() and item.suffix.lower() == ".strm"
+                    and _episode_key_from_name(item.name) == key
+                ]
+            except OSError:
+                link_files = []
+            if link_files:
+                primary = None
+                for link_file in link_files:
+                    try:
+                        if link_file.read_text(encoding="utf-8", errors="ignore").strip() == keeper_content:
+                            primary = link_file
+                            break
+                    except OSError:
+                        continue
+                if primary is None:
+                    primary = max(link_files, key=lambda item: item.stat().st_mtime)
+                try:
+                    primary_content = primary.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    primary_content = ""
+                if primary_content != keeper_content:
+                    try:
+                        primary.unlink(missing_ok=True)
+                        primary.write_text(keeper_content + ("\n" if not keeper_content.endswith("\n") else ""), encoding="utf-8")
+                    except OSError as exc:
+                        logger.warning(
+                            f"【{self.plugin_name}】修正 STRM 链接失败：{self._safe_error(str(exc))}"
+                        )
+                for extra in link_files:
+                    if extra != primary:
+                        try:
+                            extra.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+            for loser in losers:
+                if (
+                    loser["cloud_dir"] != keeper["cloud_dir"]
+                    or loser["cloud_name"] != keeper["cloud_name"]
+                ):
+                    try:
+                        client.remove(loser["cloud_dir"], [loser["cloud_name"]])
+                        removed_clouds += 1
+                    except Exception as exc:
+                        logger.warning(
+                            f"【{self.plugin_name}】删除低码率云端文件失败：{loser['cloud_name']}，"
+                            f"{self._safe_error(exc)}"
+                        )
+                        continue
+                try:
+                    loser["path"].unlink(missing_ok=True)
+                    removed_sources += 1
+                except OSError as exc:
+                    logger.warning(
+                        f"【{self.plugin_name}】删除低码率源文件失败：{loser['path'].name}，"
+                        f"{self._safe_error(str(exc))}"
+                    )
+            self._log_info(
+                f"【{self.plugin_name}】重复集清理 {key}：保留 {keeper['path'].name}"
+                f"（{keeper['size']} 字节），删除 {len(losers)} 个低码率副本",
+                level="standard",
+            )
+        return removed_sources, removed_clouds
+
+    def _cleanup_duplicate_paths(self, paths: List[str], client: Any) -> Dict[str, int]:
+        """清理多个路径下的同集重复文件。"""
+        removed_sources = 0
+        removed_clouds = 0
+        seen: set[Tuple[str, str]] = set()
+        for path_text in paths:
+            for links_dir, source_dir in self._season_paths_for_cleanup(path_text):
+                pair_key = (str(links_dir), str(source_dir))
+                if pair_key in seen:
+                    continue
+                seen.add(pair_key)
+                sources, clouds = self._cleanup_duplicate_pair(links_dir, source_dir, client)
+                removed_sources += sources
+                removed_clouds += clouds
+        return {"removed_sources": removed_sources, "removed_clouds": removed_clouds}
+
+    def _cleanup_after_transfer(self, target_path: str) -> None:
+        """整理完成后自动清理同集低码率重复文件。"""
+        if not self._enabled or not self._cleanup_duplicates or not target_path:
+            return
+        pairs = self._season_paths_for_cleanup(target_path)
+        if not pairs:
+            return
+        if not any("/电视剧/" in str(links_dir) or "/电视剧/" in str(source_dir) for links_dir, source_dir in pairs):
+            return
+        try:
+            with self._cleanup_lock:
+                storage = self._resolve_openlist_storage()
+                client = self._create_openlist_client(storage)
+                try:
+                    summary = self._cleanup_duplicate_paths([target_path], client)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+            removed = int(summary.get("removed_sources") or 0)
+            if removed:
+                self._log_info(
+                    f"【{self.plugin_name}】整理后自动清理低码率重复文件 {removed} 个"
+                    f"（云端 {int(summary.get('removed_clouds') or 0)} 个）",
+                    level="simple",
+                )
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】整理后自动清理重复文件异常："
+                f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+            )
+
     @staticmethod
     def _extract_transfer_source_path(event: Event) -> str:
         """从整理完成事件中读取源文件路径。"""
@@ -3029,11 +3341,14 @@ class PthdtvCloud(_PluginBase):
 
     @_register_transfer_events
     def transfer_completed(self, event: Event) -> None:
-        """MP 整理完成后清理待整理目录残留，并按配置通知 SmartStrm 执行任务。"""
-        if not self._enabled or not self._cloud_pending_dir:
+        """MP 整理完成后清理待整理目录残留、低码率重复文件，并按配置通知 SmartStrm 执行任务。"""
+        if not self._enabled:
             return
         source_path = self._extract_transfer_source_path(event)
-        if not source_path or not _path_is_within(source_path, self._cloud_pending_dir):
+        target_path = self._extract_transfer_target_path(event)
+        if not self._cloud_pending_dir or not source_path or not _path_is_within(source_path, self._cloud_pending_dir):
+            if not self._is_subtitle_transfer_event(event):
+                self._cleanup_after_transfer(target_path)
             return
         try:
             storage = self._resolve_openlist_storage()
@@ -3050,6 +3365,8 @@ class PthdtvCloud(_PluginBase):
                 f"【{self.plugin_name}】整理后清理待整理目录残留异常："
                 f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
             )
+        if not self._is_subtitle_transfer_event(event):
+            self._cleanup_after_transfer(target_path)
         if self._smartstrm_enabled:
             try:
                 self._notify_smartstrm_for_transfer(event, source_path)
@@ -3367,6 +3684,50 @@ class PthdtvCloud(_PluginBase):
         if skipped:
             message += f"（{skipped} 个任务本地文件已不存在）"
         return schemas.Response(success=False, message=message)
+
+    def cleanup_duplicate_files(self, payload: Optional[dict] = Body(default=None)) -> schemas.Response:
+        """手工清理指定季目录中的同集低码率重复文件（保留体积更大的版本）。"""
+        if not self._enabled:
+            return schemas.Response(success=False, message="插件未启用")
+        paths: List[str] = []
+        if isinstance(payload, dict):
+            root = str(payload.get("path") or "").strip()
+            if root:
+                paths.append(root)
+            raw_paths = payload.get("paths")
+            if isinstance(raw_paths, list):
+                paths.extend(str(item).strip() for item in raw_paths if str(item).strip())
+        if not paths:
+            return schemas.Response(success=False, message="请提供 path 或 paths 季目录路径")
+        try:
+            with self._cleanup_lock:
+                storage = self._resolve_openlist_storage()
+                client = self._create_openlist_client(storage)
+                try:
+                    summary = self._cleanup_duplicate_paths(paths, client)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+            removed = int(summary.get("removed_sources") or 0)
+            if removed:
+                message = (
+                    f"已清理 {removed} 个低码率重复文件"
+                    f"（删除云端文件 {int(summary.get('removed_clouds') or 0)} 个）"
+                )
+                self._log_info(f"【{self.plugin_name}】{message}", level="simple")
+            else:
+                message = "未发现需要清理的同集重复文件"
+            return schemas.Response(success=True, message=message)
+        except OpenListError as exc:
+            message = self._safe_error(exc.message)
+            logger.warning(f"【{self.plugin_name}】清理重复文件失败：{message}")
+            return schemas.Response(success=False, message=f"清理失败：{message}")
+        except Exception as exc:
+            message = self._safe_error(f"{type(exc).__name__}: {exc}")
+            logger.warning(f"【{self.plugin_name}】清理重复文件异常：{message}")
+            return schemas.Response(success=False, message=f"清理失败：{message}")
 
     # ------------------------------------------------------------------
     # 内部实现：站点搜索、取种、统计与日志
@@ -3950,6 +4311,7 @@ class PthdtvCloud(_PluginBase):
             if not enclosure or not title or enclosure in seen_enclosures:
                 continue
             self._remember(self._owned_cookies, cookie)
+            bitrate_label = _episode_bitrate_label(title, description or "", size)
             torrent = TorrentInfo(
                 site=None,
                 site_name=SITE_NAME,
@@ -3968,7 +4330,7 @@ class PthdtvCloud(_PluginBase):
                 pubdate=_normalize_pubdate(post.get("date")),
                 pri_order=self._resource_priority,
                 category=_infer_category(mtype, title),
-                labels=[self.plugin_name],
+                labels=[self.plugin_name, *([bitrate_label] if bitrate_label else [])],
             )
             seen_enclosures.add(enclosure)
             torrents.append(torrent)
