@@ -188,7 +188,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -324,8 +324,16 @@ class PthdtvCloud(_PluginBase):
                 "endpoint": self.get_torrent,
                 "methods": ["GET"],
                 "allow_anonymous": True,
+                "summary": "按签名令牌返回高清剧集网帖子种子（旧地址兼容）",
+                "description": "保留给已生成的旧签名种子地址使用；新地址使用带 .torrent 后缀的路由。",
+            },
+            {
+                "path": "/torrent/{filename}",
+                "endpoint": self.get_torrent_file,
+                "methods": ["GET"],
+                "allow_anonymous": True,
                 "summary": "按签名令牌返回高清剧集网帖子种子",
-                "description": "由宿主或 OpenList 按需获取种子附件；令牌包含帖子 ID 与有效期，由插件内部校验。",
+                "description": "URL 以 .torrent 结尾，便于 OpenList/光鸭识别为种子资源并解析为媒体文件。",
             },
         ]
 
@@ -1627,12 +1635,22 @@ class PthdtvCloud(_PluginBase):
                     return {"ok": False, "status": "failed", "reason": reason, "partial": True}
                 if kind == "success":
                     snapshot = self._inspect_temp_dir(client, temp_dir)
-                    if snapshot and snapshot.get("files"):
+                    files = (snapshot or {}).get("files") or []
+                    if files and self._is_only_torrent_artifacts(files):
+                        preview = "、".join(str(item) for item in files[:3])
+                        return {
+                            "ok": False,
+                            "status": "failed",
+                            "reason": f"离线任务只落地了种子文件（{preview}），未解析为媒体内容",
+                            "partial": False,
+                            "torrent_only": True,
+                        }
+                    if snapshot and files:
                         return {
                             "ok": True,
                             "status": "success",
                             "top_names": snapshot.get("names") or [],
-                            "files": snapshot.get("files") or [],
+                            "files": files,
                         }
                     last_error = "离线任务已完成，但临时目录暂未发现非空落地文件"
             remaining = deadline - time.monotonic()
@@ -1758,6 +1776,17 @@ class PthdtvCloud(_PluginBase):
             elif self._item_size(item) > 0:
                 result.append(rel)
         return result
+
+    @staticmethod
+    def _is_torrent_artifact(name: str) -> bool:
+        """判断落地文件名是否只是种子文件（光鸭未解析时的兜底命名）。"""
+        base = posixpath.basename(str(name or "").strip()).lower()
+        return base == "torrent" or base.endswith(".torrent")
+
+    @classmethod
+    def _is_only_torrent_artifacts(cls, files: List[str]) -> bool:
+        """临时目录所有非空落地文件都是种子文件时，不能视为云收藏成功。"""
+        return bool(files) and all(cls._is_torrent_artifact(item) for item in files)
 
     @staticmethod
     def _is_dir_item(item: Dict[str, Any]) -> bool:
@@ -2381,13 +2410,13 @@ class PthdtvCloud(_PluginBase):
         return hashlib.sha256(raw).digest()
 
     def _make_torrent_url(self, tid: Any, base: str) -> str:
-        """构造带有效期的插件种子下载地址。"""
+        """构造带有效期的插件种子下载地址（路径以 .torrent 结尾供光鸭识别）。"""
         exp = int(time.time()) + 7 * 86400
         signature = hmac.new(self._token_secret(), f"{tid}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
         plugin_id = self.__class__.__name__
         return (
-            f"{base}/api/v1/plugin/{plugin_id}/torrent"
-            f"?tid={quote(str(tid))}&exp={exp}&token={signature}"
+            f"{base}/api/v1/plugin/{plugin_id}/torrent/{quote(str(tid))}.torrent"
+            f"?exp={exp}&token={signature}"
         )
 
     def _verify_torrent_token(self, tid: str, exp: int, token: str) -> bool:
@@ -2400,6 +2429,13 @@ class PthdtvCloud(_PluginBase):
             return False
         expected = hmac.new(self._token_secret(), f"{tid}:{exp_value}".encode("utf-8"), hashlib.sha256).hexdigest()
         return bool(token) and hmac.compare_digest(expected, str(token))
+
+    def get_torrent_file(self, filename: str, exp: int = 0, token: str = "") -> Any:
+        """新签名取种路由入口：从 <tid>.torrent 路径提取帖子 ID。"""
+        tid = str(filename or "").strip()
+        if tid.lower().endswith(".torrent"):
+            tid = tid[:-8]
+        return self.get_torrent(tid=tid, exp=exp, token=token)
 
     def get_torrent(self, tid: str, exp: int = 0, token: str = "") -> Any:
         """按签名令牌延迟获取帖子种子附件，并缓存 info_hash 对应签名取种地址。"""

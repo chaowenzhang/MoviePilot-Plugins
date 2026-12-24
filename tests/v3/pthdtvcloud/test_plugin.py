@@ -195,6 +195,7 @@ class FakeOpenListClient:
         self.closed = False
         self.files = {}
         self.temp_tree = {"Show.S01E01.mkv": 1024}
+        self.temp_trees = []
         self._task_seq = 0
 
     def authenticate(self):
@@ -235,7 +236,8 @@ class FakeOpenListClient:
                 return copy.deepcopy(effect)
         self._task_seq += 1
         task_id = f"task-{self._task_seq}"
-        self.files[path] = self._materialize_tree(path, self.temp_tree)
+        tree = self.temp_trees.pop(0) if self.temp_trees else self.temp_tree
+        self.files[path] = self._materialize_tree(path, tree)
         return [{"id": task_id, "state": 0, "status": ""}]
 
     def get_task(self, tid):
@@ -812,6 +814,31 @@ def test_signed_url_priority_magnet_degrade_and_retry(monkeypatch):
     assert plugin3._stats["cloud_success"] == 1
 
 
+def test_torrent_only_landing_degrades_to_magnet(monkeypatch):
+    """签名地址只落地种子文件时不能算成功，应清理并按候选顺序降级 magnet。"""
+    client = FakeOpenListClient()
+    client.temp_trees = [{"torrent": 512}, {"Show.S01E01.mkv": 2048}]
+    client.task_responses = [
+        {"state": 2, "status": "completed"},
+        {"state": 2, "status": "completed"},
+    ]
+    plugin = _make_plugin(monkeypatch, fake_client=client)
+    content = _torrent_bytes(size=1024)
+    meta = parse_torrent_bytes(content)
+    signed_url = "https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent/1.torrent?exp=1&token=sig"
+    plugin._cache_signed_url(info_hash=meta.info_hash, url=signed_url)
+    result = plugin.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin))
+    assert result and result[1] == meta.info_hash
+    assert "云收藏成功" in result[3]
+    assert len(client.add_calls) == 2
+    assert client.add_calls[0]["urls"] == [signed_url]
+    assert client.add_calls[1]["urls"][0].startswith("magnet:?")
+    assert client.cancel_calls and client.cancel_calls[0]["tid"] == "task-1"
+    assert len(client.move_calls) == 1
+    assert plugin._stats["cloud_success"] == 1
+    assert plugin._stats["cloud_failed"] == 0
+
+
 def test_polling_failure_timeout_partial_and_query_exception(monkeypatch):
     content = _torrent_bytes(size=1024)
     # 失败任务立即失败并取消/清理
@@ -1107,8 +1134,7 @@ def test_search_lazy_url_cache_stats_and_log_redaction(monkeypatch):
     assert len(results) == 1
     torrent = results[0]
     assert torrent.site_name == "高清剧集网"
-    assert "/api/v1/plugin/PthdtvCloud/torrent?" in torrent.enclosure
-    assert "tid=214656" in torrent.enclosure
+    assert "/api/v1/plugin/PthdtvCloud/torrent/214656.torrent?" in torrent.enclosure
     assert torrent.labels == ["高清剧集网（云盘版）"]
     assert torrent.title.startswith("庆余年.第二季")
     assert torrent.size == 2 * 1024 ** 3
@@ -1132,12 +1158,14 @@ def test_search_lazy_url_cache_stats_and_log_redaction(monkeypatch):
     from app.sdk.plugin import _PluginBase
     plugin._client = FakeBtClient()
     plugin._logged_in = True
-    response = PthdtvCloud.get_torrent(plugin, "214656", int(query["exp"][0]), query["token"][0])
+    response = PthdtvCloud.get_torrent_file(plugin, "214656.torrent", int(query["exp"][0]), query["token"][0])
     data = bytes(response.body)
     meta = parse_torrent_bytes(data)
     assert meta.info_hash in plugin._owned_hashes
     cached_url = plugin._signed_urls_by_hash[meta.info_hash][1]
-    assert "/api/v1/plugin/PthdtvCloud/torrent?" in cached_url
+    assert "/api/v1/plugin/PthdtvCloud/torrent/214656.torrent?" in cached_url
+    # 旧签名地址 /torrent?tid=... 仍兼容
+    assert plugin._verify_torrent_token("214656", int(query["exp"][0]), query["token"][0]) is True
 
     # 统计事件：带本插件标签的下载记录一次
     class _Event:
