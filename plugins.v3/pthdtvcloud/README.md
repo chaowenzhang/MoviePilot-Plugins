@@ -53,6 +53,12 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
 | `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务 | 空 |
 | `qb_download_dir` | 使用回退下载器时必填；MoviePilot 与下载器容器共享的本地下载目录（如 `/strm/pthdtvcloud`）。插件只监控该目录下自己创建的 `pthdtv-<timestamp>-<随机>` 任务子目录；不要给此目录配置 MoviePilot 目录监控 | 空 |
+| `smartstrm_enabled` | 启用整理完成后联动 SmartStrm | 关闭 |
+| `smartstrm_webhook_url` | SmartStrm 系统设置 → Webhook 中的完整 Webhook 地址（含 `/webhook/<token>`，属敏感凭据，日志/错误不输出） | 空 |
+| `smartstrm_task_name` | SmartStrm 默认任务名；路径映射未匹配或未配置映射时使用，多个任务名可用逗号分隔 | 空 |
+| `smartstrm_path_map` | 可选，多行映射，每行 `整理后媒体库路径前缀=SmartStrm任务名`，多个任务名可用逗号分隔；配置映射后优先按最长前缀匹配，未匹配则不触发 | 空 |
+| `smartstrm_delay_seconds` | 通知 SmartStrm 后延迟执行秒数 | `0` |
+| `smartstrm_debounce_seconds` | SmartStrm 同一任务防抖秒数，避免连续整理多集时重复触发 | `60` |
 
 在 MoviePilot 整理完成（`TransferComplete` / `SubtitleTransferComplete`）后，插件会自动检查待整理目录：删除已不再包含视频/字幕的残留目录，以及根目录下广告图片、文本、旧 `torrent` 等非媒体文件；仍含视频或字幕的目录不会被误删。
 
@@ -87,6 +93,33 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 - `qb_download_dir` 必须是 MoviePilot 与 qB 容器都能访问的同一物理目录（同一路径或各自挂载到同一物理路径；本插件按同一绝对路径传入 qB 并从本地读取上传）；
 - `cloud_temp_dir`、`cloud_pending_dir` 仍需配置合法且互不嵌套；
 - 上传失败会删除本次临时半成品并保留 qB 任务与本地文件重试，重试 3 次仍失败标记失败；qB 任务超时/异常只标记失败，不自动删除文件。
+
+## SmartStrm 整理后联动
+
+启用 `smartstrm_enabled` 并配置 Webhook 地址后，当 MoviePilot 完成来自 `cloud_pending_dir` 的整理任务（`TransferComplete` 事件）时，插件会按 SmartStrm 开发者接口发送请求：
+
+```json
+{
+  "event": "a_task",
+  "task": {"name": "电视剧"},
+  "delay": 0,
+  "debounce": 60
+}
+```
+
+- 仅响应本插件任务（整理源路径位于 `cloud_pending_dir` 下）的整理完成事件；PT 或其他来源的整理不会触发；
+- `SubtitleTransferComplete` / 音频整理完成事件不会重复触发；
+- 任务名解析：优先按 `smartstrm_path_map` 的媒体库路径前缀匹配（最长前缀优先），未配置路径映射时使用 `smartstrm_task_name`；
+- 支持 `smartstrm_delay_seconds` 延迟与 `smartstrm_debounce_seconds` 防抖；
+- 通知失败自动重试一次并记录到插件数据页统计，不阻断原整理流程；
+- Webhook 地址含 token，插件日志、错误信息与数据页记录均不输出完整 URL/token；连接测试只校验配置格式，不会主动触发 SmartStrm 任务。
+
+SmartStrm 侧可参考当前任务配置填写示例：
+
+```text
+/光鸭/strm/电视=电视剧
+/光鸭/strm/电影=电影
+```
 
 ## GuangYaPan 同盘直落注意
 
@@ -134,6 +167,7 @@ OpenList v4.2.10 的 `GuangYaPan` 离线下载工具会先解析资源再创建�
 | 移动到待整理目录失败并提示同名项 | 待整理目录存在同名文件/目录，插件为防覆盖已终止；处理同名项后重试 |
 | 文件已在待整理目录但 MoviePilot 不整理 | 检查待整理目录是否在 MoviePilot 目录监控范围内、路径映射和权限 |
 | 超时/失败后希望本地下载 | 配置 `fallback_downloader=qb` 与 `qb_download_dir`；插件会沿用原版广告附件过滤、集数推导与 `custom_words` 规则提交 qB，并在完成后上传待整理目录、清理 qB 任务与本地文件 |
+| SmartStrm 未触发任务 | 确认 `smartstrm_enabled` 开启、Webhook 地址来自 SmartStrm 系统设置 → Webhook、任务名存在于 SmartStrm、`smartstrm_path_map` 路径前缀能匹配整理后的媒体库目标路径；查看插件日志与数据页 SmartStrm 失败计数 |
 | 回退上传失败 | 查看插件日志与数据页回退任务说明；确认 `/api/fs/put` 可达、`cloud_temp_dir`/`cloud_pending_dir` 可写、待整理目录与 qB 下载目录未被同名项占用；上传失败保留 qB 文件重试 |
 
 ## 本地测试

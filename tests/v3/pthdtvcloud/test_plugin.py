@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import posixpath
 import re
 import sys
@@ -406,6 +407,14 @@ def _new_plugin() -> PthdtvCloud:
     plugin._last_search_count = 0
     plugin._qb_download_dir = ""
     plugin._fallback_downloader = ""
+    plugin._smartstrm_enabled = False
+    plugin._smartstrm_webhook_url = ""
+    plugin._smartstrm_task_name = ""
+    plugin._smartstrm_path_map_raw = ""
+    plugin._smartstrm_path_map_entries = []
+    plugin._smartstrm_path_map_error = ""
+    plugin._smartstrm_delay_seconds = 0
+    plugin._smartstrm_debounce_seconds = 60
     plugin._owned_cookies = set()
     plugin._owned_hashes = set()
     plugin._url_cache_lock = threading.RLock()
@@ -563,6 +572,12 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_poll_seconds": 5,
         "fallback_downloader": "",
         "qb_download_dir": "",
+        "smartstrm_enabled": False,
+        "smartstrm_webhook_url": "",
+        "smartstrm_task_name": "",
+        "smartstrm_path_map": "",
+        "smartstrm_delay_seconds": 0,
+        "smartstrm_debounce_seconds": 60,
     }
     # 只把 type=alist 的实例放入选项
     assert helper.get_storagies()[0].type == "alist"
@@ -584,6 +599,12 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "offline_tool": "",
         "fallback_downloader": " qb ",
         "qb_download_dir": "/strm/pthdtvcloud/",
+        "smartstrm_enabled": True,
+        "smartstrm_webhook_url": " http://smartstrm:8024/webhook/token123 ",
+        "smartstrm_task_name": " 电视剧 ",
+        "smartstrm_path_map": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影, 电影2",
+        "smartstrm_delay_seconds": 99999,
+        "smartstrm_debounce_seconds": -1,
         "openlist_storage": " alist-1 ",
     })
     assert plugin.get_state() is True
@@ -597,6 +618,15 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
     assert plugin._offline_tool == "GuangYaPan"
     assert plugin._fallback_downloader == "qb"
     assert plugin._qb_download_dir == "/strm/pthdtvcloud"
+    assert plugin._smartstrm_enabled is True
+    assert plugin._smartstrm_webhook_url == "http://smartstrm:8024/webhook/token123"
+    assert plugin._smartstrm_task_name == "电视剧"
+    assert plugin._smartstrm_delay_seconds == 3600
+    assert plugin._smartstrm_debounce_seconds == 0
+    assert plugin._smartstrm_path_map_entries == [
+        ("/光鸭/strm/电视", ["电视剧"]),
+        ("/光鸭/strm/电影", ["电影", "电影2"]),
+    ]
     assert plugin._openlist_storage == "alist-1"
 
 
@@ -1717,3 +1747,260 @@ def test_openlist_client_upload_file_streams_content_and_headers():
     assert headers["Content-Length"] == str(len(b"video-bytes" * 100))
     assert headers["Content-Type"] == "application/octet-stream"
     assert http.calls[0]["timeout"] >= 6000
+
+
+# ---------------------------------------------------------------------------
+# SmartStrm 整理后联动
+# ---------------------------------------------------------------------------
+class FakeSmartStrmClient:
+    def __init__(self, errors=None):
+        self.errors = list(errors or [])
+        self.calls = []
+        self.closed = False
+
+    def notify_task(self, task_name, *, delay=0, debounce=0):
+        self.calls.append({"task_name": task_name, "delay": delay, "debounce": debounce})
+        if self.errors:
+            error = self.errors.pop(0)
+            if isinstance(error, Exception):
+                raise error
+        return {"code": 200, "message": "ok"}
+
+    def close(self):
+        self.closed = True
+
+
+def _transfer_event(source, target, *, title="广州风云", event_type="transfer.complete"):
+    return SimpleNamespace(
+        event_type=event_type,
+        event_data={
+            "event_type": event_type,
+            "mediainfo": {"title": title},
+            "transferinfo": {
+                "success": True,
+                "fileitem": {"path": source, "type": "file"},
+                "target_item": {"path": target, "type": "file"},
+                "target_diritem": {"path": target.rsplit("/", 1)[0], "type": "dir"},
+            },
+        },
+    )
+
+
+def test_smartstrm_notifies_after_transfer_complete_and_cleans(monkeypatch):
+    from app.sdk.events import Event
+
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/pending": [{"name": "Done", "is_dir": True, "size": 0}],
+        "/cloud/pending/Done": [],
+    }
+    plugin = _make_plugin(
+        monkeypatch,
+        {
+            "smartstrm_enabled": True,
+            "smartstrm_webhook_url": "http://smartstrm.local:8024/webhook/token-abc",
+            "smartstrm_task_name": "电视剧",
+            "smartstrm_delay_seconds": 5,
+            "smartstrm_debounce_seconds": 30,
+        },
+        fake_client=client,
+    )
+    fake_smart = FakeSmartStrmClient()
+    plugin._create_smartstrm_client = lambda: fake_smart
+    event = _transfer_event(
+        "/cloud/pending/Done/Show.S01E15.mkv",
+        "/光鸭/strm/电视/国产剧/广州风云 (2026)/Season 1/广州风云 - S01E15.(mkv).strm",
+    )
+    plugin.transfer_completed(event)
+    assert fake_smart.calls == [{"task_name": "电视剧", "delay": 5, "debounce": 30}]
+    assert fake_smart.closed is True
+    assert plugin._stats["smartstrm_notified"] == 1
+    assert plugin._stats["smartstrm_failures"] == 0
+    assert plugin._stats["recent_cloud"][0]["status"] == "smartstrm_notified"
+    assert "SmartStrm 任务：电视剧" in plugin._stats["recent_cloud"][0]["detail"]
+    assert "token-abc" not in json.dumps(plugin._stats, ensure_ascii=False)
+    # 原整理后清理仍执行
+    assert {"dir": "/cloud/pending", "names": ["Done"]} in client.remove_calls
+
+
+def test_smartstrm_path_mapping_precedence_and_scope(monkeypatch):
+    from app.sdk.events import Event
+
+    plugin = _make_plugin(
+        monkeypatch,
+        {
+            "smartstrm_enabled": True,
+            "smartstrm_webhook_url": "http://smartstrm.local:8024/webhook/token-abc",
+            "smartstrm_task_name": "默认任务",
+            "smartstrm_path_map": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影, 电影2",
+        },
+        fake_client=FakeOpenListClient(),
+    )
+    fake_smart = FakeSmartStrmClient()
+    plugin._create_smartstrm_client = lambda: fake_smart
+    plugin.transfer_completed(_transfer_event(
+        "/cloud/pending/Done/Show.S01E15.mkv",
+        "/光鸭/strm/电视/国产剧/广州风云 (2026)/Season 1/file.strm",
+    ))
+    plugin.transfer_completed(_transfer_event(
+        "/cloud/pending/Done/Movie.2024.mkv",
+        "/光鸭/strm/电影/剧情片/电影 (2024)/电影 (2024).(mkv).strm",
+    ))
+    assert [call["task_name"] for call in fake_smart.calls] == ["电视剧", "电影", "电影2"]
+    # 路径映射存在但未匹配时不触发默认任务
+    plugin.transfer_completed(_transfer_event(
+        "/cloud/pending/Done/Kid.S01E01.mkv",
+        "/光鸭/strm/儿童/动画/某动画 (2025)/Season 1/file.strm",
+    ))
+    # 非待整理目录来源不处理
+    plugin.transfer_completed(_transfer_event(
+        "/other/Done/Show.S01E01.mkv",
+        "/光鸭/strm/电视/国产剧/别的剧 (2026)/file.strm",
+    ))
+    # 字幕整理事件不重复触发
+    plugin.transfer_completed(_transfer_event(
+        "/cloud/pending/Done/Show.S01E01.ass",
+        "/光鸭/strm/电视/国产剧/广州风云 (2026)/Season 1/file.ass",
+        event_type="transfer.subtitle.complete",
+    ))
+    assert len(fake_smart.calls) == 3
+
+
+def test_smartstrm_default_tasks_and_failure_does_not_leak_token(monkeypatch):
+    from app.sdk.events import Event
+
+    plugin = _make_plugin(
+        monkeypatch,
+        {
+            "smartstrm_enabled": True,
+            "smartstrm_webhook_url": "http://smartstrm.local:8024/webhook/secret-token-zyx",
+            "smartstrm_task_name": "电视剧，电影",
+        },
+        fake_client=FakeOpenListClient(),
+    )
+    fake_smart = FakeSmartStrmClient([
+        pthdtvcloud_mod.SmartStrmError("SmartStrm Webhook 请求失败（HTTP 500）"),
+        pthdtvcloud_mod.SmartStrmError("SmartStrm Webhook 请求失败（HTTP 500）"),
+        pthdtvcloud_mod.SmartStrmError("SmartStrm Webhook 请求失败（HTTP 500）"),
+        pthdtvcloud_mod.SmartStrmError("SmartStrm Webhook 请求失败（HTTP 500）"),
+    ])
+    plugin._create_smartstrm_client = lambda: fake_smart
+    event = _transfer_event(
+        "/cloud/pending/Done/Show.S01E15.mkv",
+        "/光鸭/strm/电视/国产剧/广州风云 (2026)/Season 1/file.strm",
+    )
+    plugin.transfer_completed(event)
+    # 每个任务尝试 2 次
+    assert [call["task_name"] for call in fake_smart.calls] == ["电视剧", "电视剧", "电影", "电影"]
+    assert plugin._stats["smartstrm_failures"] == 2
+    detail = json.dumps(plugin._stats, ensure_ascii=False)
+    assert "secret-token-zyx" not in detail
+    assert "http://smartstrm.local" not in detail
+
+
+def test_smartstrm_config_validation_and_test_connection(monkeypatch, tmp_path):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    assert plugin._validate_smartstrm_config() == ""
+    plugin._smartstrm_enabled = True
+    plugin._smartstrm_webhook_url = ""
+    plugin._smartstrm_task_name = ""
+    assert "Webhook" in plugin._validate_smartstrm_config()
+    plugin._smartstrm_webhook_url = "smartstrm.local:8024/webhook/token"
+    plugin._smartstrm_task_name = "电视剧"
+    assert "http(s)" in plugin._validate_smartstrm_config()
+    plugin._smartstrm_webhook_url = "http://smartstrm.local:8024/settings"
+    assert "/webhook/" in plugin._validate_smartstrm_config()
+    plugin._smartstrm_webhook_url = "http://smartstrm.local:8024/webhook/token"
+    plugin._smartstrm_path_map_error = "映射格式错误"
+    assert "映射格式错误" in plugin._validate_smartstrm_config()
+    plugin._smartstrm_path_map_error = ""
+    plugin._smartstrm_path_map_entries = []
+    plugin._smartstrm_task_name = ""
+    assert "任务名" in plugin._validate_smartstrm_config()
+    entries, err = pthdtvcloud_mod._parse_smartstrm_path_map("/光鸭/strm/电视=电视剧\n# comment\n/光鸭/strm/电影=电影，电影2")
+    assert err == "" and entries == [
+        ("/光鸭/strm/电视", ["电视剧"]),
+        ("/光鸭/strm/电影", ["电影", "电影2"]),
+    ]
+    assert "格式错误" in pthdtvcloud_mod._parse_smartstrm_path_map("bad-line")[1]
+    assert "以 / 开头" in pthdtvcloud_mod._parse_smartstrm_path_map("relative=电视剧")[1]
+    assert "缺少任务名" in pthdtvcloud_mod._parse_smartstrm_path_map("/strm/tv=")[1]
+
+    plugin2 = _make_plugin(
+        monkeypatch,
+        {
+            "smartstrm_enabled": True,
+            "smartstrm_webhook_url": "http://smartstrm.local:8024/webhook/token",
+            "smartstrm_path_map": "/光鸭/strm/电视=电视剧",
+        },
+        fake_client=FakeOpenListClient(),
+    )
+    response = plugin2.test_connection()
+    assert response.success is True
+    assert "SmartStrm 联动已配置" in response.message
+    assert "token" not in response.message
+
+    plugin3 = _make_plugin(
+        monkeypatch,
+        {
+            "smartstrm_enabled": True,
+            "smartstrm_webhook_url": "bad-url",
+            "smartstrm_task_name": "电视剧",
+        },
+        fake_client=FakeOpenListClient(),
+    )
+    response3 = plugin3.test_connection()
+    assert response3.success is False
+    assert "SmartStrm" in response3.message
+
+
+def test_smartstrm_client_posts_a_task_and_redacts_errors():
+    from pthdtvcloud.smartstrm import SmartStrmClient, SmartStrmError
+
+    webhook = "http://smartstrm.local:8024/webhook/secret-token-abc"
+    def handler(call):
+        assert call["method"] == "POST"
+        assert call["url"] == webhook
+        assert call["json"]["event"] == "a_task"
+        assert call["headers"]["Content-Type"] == "application/json"
+        return FakeResponse(200, {"code": 200, "message": "ok"})
+
+    http = FakeHTTP(handler)
+    client = SmartStrmClient(webhook, http_client=http)
+    assert client.validate() == ""
+    result = client.notify_task("电视剧", delay=5, debounce=30)
+    assert result == {"code": 200, "message": "ok"}
+    assert http.calls[0]["json"] == {
+        "event": "a_task",
+        "task": {"name": "电视剧"},
+        "delay": 5,
+        "debounce": 30,
+    }
+    client.notify_task("电影")
+    assert http.calls[1]["json"] == {"event": "a_task", "task": {"name": "电影"}}
+
+    # HTTP 错误与返回 success=false 均抛出脱敏错误
+    bad_http = FakeHTTP(lambda call: FakeResponse(500, {
+        "message": "token=secret-token-abc " + webhook,
+    }))
+    bad_client = SmartStrmClient(webhook, http_client=bad_http)
+    with pytest.raises(SmartStrmError) as excinfo:
+        bad_client.notify_task("电视剧")
+    msg = str(excinfo.value)
+    assert "secret-token-abc" not in msg
+    assert "http://smartstrm.local" not in msg
+
+    false_http = FakeHTTP(lambda call: FakeResponse(200, {"success": False, "message": "task not found"}))
+    with pytest.raises(SmartStrmError) as excinfo2:
+        SmartStrmClient(webhook, http_client=false_http).notify_task("missing")
+    assert "返回失败" in str(excinfo2.value)
+
+    connect_http = FakeHTTP(lambda call: (_ for _ in ()).throw(ConnectionError(webhook)))
+    with pytest.raises(SmartStrmError) as excinfo3:
+        SmartStrmClient(webhook, http_client=connect_http).notify_task("电视剧")
+    assert "secret-token-abc" not in str(excinfo3.value)
+    assert "无法连接 SmartStrm Webhook" in str(excinfo3.value)
+
+    assert "未配置" in SmartStrmClient("").validate()
+    assert "http(s)" in SmartStrmClient("ftp://x/webhook/a").validate()
+    assert "/webhook/" in SmartStrmClient("http://x:8024/settings").validate()

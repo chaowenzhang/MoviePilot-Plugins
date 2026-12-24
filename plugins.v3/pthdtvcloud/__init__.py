@@ -38,6 +38,7 @@ from app.sdk.services import DownloaderHelper, StorageHelper
 from .bt_site import DEFAULT_BASE, USER_AGENT, BtSiteClient, BtSiteError
 from .bt_torrent import BencodeError, TorrentMeta, parse_torrent_bytes
 from .openlist import OpenListClient, OpenListError, normalize_api_root, redact_text
+from .smartstrm import SmartStrmClient, SmartStrmError
 
 SITE_NAME = "高清剧集网"
 OWN_LABEL = "高清剧集网（云盘版）"
@@ -66,6 +67,10 @@ FALLBACK_STALL_CHECK_LIMIT = 3
 FALLBACK_TASK_RETENTION_SECONDS = 7 * 86400
 FALLBACK_MAX_TASKS = 100
 FALLBACK_MAX_RECENT = 20
+SMARTSTRM_DEFAULT_DEBOUNCE = 60
+SMARTSTRM_MAX_DELAY = 3600
+SMARTSTRM_MAX_DEBOUNCE = 3600
+SMARTSTRM_MAX_ATTEMPTS = 2
 FALLBACK_STATUS_LABELS = {
     "pending": "等待 qB 下载",
     "uploading": "上传待整理目录中",
@@ -213,6 +218,45 @@ def _path_is_within(child: str, parent: str) -> bool:
     return child_norm.startswith(parent_norm.rstrip("/") + "/")
 
 
+def _strip_storage_uri_prefix(path: Any) -> str:
+    """去掉 MP 文件项路径里的存储实例前缀（如 storage-id:/path），保留普通路径与 Windows 盘符。"""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    match = re.match(r"^(?![A-Za-z]:/)[A-Za-z0-9][A-Za-z0-9_.-]*:(/.*)$", text)
+    if match:
+        text = match.group(1)
+    if not text.startswith("/"):
+        return text
+    return posixpath.normpath(text)
+
+
+def _parse_smartstrm_path_map(raw: Any) -> Tuple[List[Tuple[str, List[str]]], str]:
+    """解析 SmartStrm 路径映射：每行 媒体库路径前缀=任务名（多个任务用逗号分隔）。"""
+    entries: List[Tuple[str, List[str]]] = []
+    for index, raw_line in enumerate(str(raw or "").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            return [], f"SmartStrm 路径映射第 {index} 行格式错误（应为 路径=任务名）"
+        left, right = line.split("=", 1)
+        prefix = str(left or "").strip()
+        tasks = [
+            item.strip() for item in re.split(r"[,，]", str(right or ""))
+            if item.strip()
+        ]
+        if not prefix.startswith("/"):
+            return [], f"SmartStrm 路径映射第 {index} 行路径必须以 / 开头"
+        parts = [part for part in prefix.split("/") if part]
+        if any(part in (".", "..") for part in parts) or posixpath.normpath(prefix) == "/":
+            return [], f"SmartStrm 路径映射第 {index} 行路径无效"
+        if not tasks:
+            return [], f"SmartStrm 路径映射第 {index} 行缺少任务名"
+        entries.append((posixpath.normpath(prefix), tasks))
+    return entries, ""
+
+
 class PthdtvCloud(_PluginBase):
     """高清剧集网云盘版插件：站内搜索 + OpenList 离线下载 + 可选本地回退。"""
 
@@ -220,10 +264,10 @@ class PthdtvCloud(_PluginBase):
     plugin_desc = (
         "高清剧集网搜索来源，优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，"
         "完成后移动到待整理目录；失败或超时可回退 qB 下载到专用目录，完成后自动上传待整理目录并清理 qB 任务；"
-        "仅处理本站资源，不接管 PT 资源。"
+        "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -255,6 +299,14 @@ class PthdtvCloud(_PluginBase):
         self._cloud_poll_seconds = DEFAULT_CLOUD_POLL
         self._fallback_downloader = ""
         self._qb_download_dir = ""
+        self._smartstrm_enabled = False
+        self._smartstrm_webhook_url = ""
+        self._smartstrm_task_name = ""
+        self._smartstrm_path_map_raw = ""
+        self._smartstrm_path_map_entries: List[Tuple[str, List[str]]] = []
+        self._smartstrm_path_map_error = ""
+        self._smartstrm_delay_seconds = 0
+        self._smartstrm_debounce_seconds = SMARTSTRM_DEFAULT_DEBOUNCE
 
         self._client: Optional[BtSiteClient] = None
         self._client_lock = threading.RLock()
@@ -310,6 +362,19 @@ class PthdtvCloud(_PluginBase):
         )
         self._fallback_downloader = str(config.get("fallback_downloader") or "").strip()
         self._qb_download_dir = _clean_config_path(config.get("qb_download_dir"))
+        self._smartstrm_enabled = bool(config.get("smartstrm_enabled"))
+        self._smartstrm_webhook_url = str(config.get("smartstrm_webhook_url") or "").strip()
+        self._smartstrm_task_name = str(config.get("smartstrm_task_name") or "").strip()
+        self._smartstrm_path_map_raw = str(config.get("smartstrm_path_map") or "").strip()
+        self._smartstrm_path_map_entries, self._smartstrm_path_map_error = _parse_smartstrm_path_map(
+            self._smartstrm_path_map_raw
+        )
+        self._smartstrm_delay_seconds = _clamp_int(
+            config.get("smartstrm_delay_seconds"), 0, SMARTSTRM_MAX_DELAY, 0
+        )
+        self._smartstrm_debounce_seconds = _clamp_int(
+            config.get("smartstrm_debounce_seconds"), 0, SMARTSTRM_MAX_DEBOUNCE, SMARTSTRM_DEFAULT_DEBOUNCE
+        )
         self._stats_lock = getattr(self, "_stats_lock", threading.RLock())
         self._stats = self._load_stats()
         self._reset_client()
@@ -332,7 +397,8 @@ class PthdtvCloud(_PluginBase):
                 f"OpenList 存储实例{'已选择' if self._openlist_storage else '未选择'}，"
                 f"离线工具 {self._offline_tool}，删除策略 {self._delete_policy}，"
                 f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}，"
-                f"qB 下载目录 {self._qb_download_dir or '未配置'}"
+                f"qB 下载目录 {self._qb_download_dir or '未配置'}，"
+                f"SmartStrm 联动{'已启用' if self._smartstrm_enabled else '未启用'}"
             )
         else:
             logger.info("高清剧集网（云盘版）插件未启用")
@@ -731,6 +797,102 @@ class PthdtvCloud(_PluginBase):
                             },
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "smartstrm_enabled",
+                                            "label": "启用 SmartStrm 整理后联动",
+                                            "hint": "本插件任务整理完成后通知 SmartStrm 执行任务生成 STRM；仅对来自待整理目录的整理事件生效。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "smartstrm_webhook_url",
+                                            "label": "SmartStrm Webhook 地址",
+                                            "type": "password",
+                                            "hint": "SmartStrm 系统设置 → Webhook 中的完整地址（包含 /webhook/<token>）；凭据仅保存在插件配置中，日志与错误不会输出敏感内容。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "smartstrm_task_name",
+                                            "label": "SmartStrm 默认任务名",
+                                            "placeholder": "电视剧",
+                                            "hint": "未配置路径映射或目标路径未匹配映射时使用；多个任务名用逗号分隔。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "smartstrm_path_map",
+                                            "label": "SmartStrm 路径映射（可选，多行）",
+                                            "rows": 2,
+                                            "placeholder": "/光鸭/strm/电视=电视剧\n/光鸭/strm/电影=电影",
+                                            "hint": "每行一项：整理后的媒体库路径前缀=SmartStrm 任务名，优先于默认任务名；多个任务名用逗号分隔。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "smartstrm_delay_seconds",
+                                            "label": "SmartStrm 延迟（秒）",
+                                            "type": "number",
+                                            "hint": "收到通知后延迟执行秒数，默认 0。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "smartstrm_debounce_seconds",
+                                            "label": "SmartStrm 防抖（秒）",
+                                            "type": "number",
+                                            "hint": "同一任务防抖秒数，默认 60，避免连续整理多集时重复触发。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -743,6 +905,7 @@ class PthdtvCloud(_PluginBase):
                                                 "OpenList 建议使用 v4.2.10+ 并配置好光鸭驱动与 GuangYaPan 离线下载工具；"
                                                 "若 OpenList 光鸭存储与临时目录同盘，会直落到目标目录，插件仍按删除策略清理本次唯一临时子目录。"
                                                 "配置回退下载器时还需填写 MP 与下载器共享的 qB 下载目录；回退任务上传成功后会清理 qB 任务与本地文件。"
+                                                "启用 SmartStrm 联动后，待整理目录中的任务整理完成后会通知 SmartStrm 执行对应任务生成 STRM。"
                                             ),
                                         },
                                     }
@@ -774,6 +937,12 @@ class PthdtvCloud(_PluginBase):
             "cloud_poll_seconds": 5,
             "fallback_downloader": "",
             "qb_download_dir": "",
+            "smartstrm_enabled": False,
+            "smartstrm_webhook_url": "",
+            "smartstrm_task_name": "",
+            "smartstrm_path_map": "",
+            "smartstrm_delay_seconds": 0,
+            "smartstrm_debounce_seconds": SMARTSTRM_DEFAULT_DEBOUNCE,
         }
 
     @staticmethod
@@ -824,6 +993,7 @@ class PthdtvCloud(_PluginBase):
             f"离线工具：{self._offline_tool}；删除策略：{self._delete_policy}；"
             f"回退下载器：{self._fallback_downloader or '未配置'}；"
             f"qB 下载目录：{self._qb_download_dir or '未配置'}；"
+            f"SmartStrm 联动：{'已启用' if self._smartstrm_enabled else '未启用'}；"
             f"最近搜索：{stats.get('last_search_at') or '暂无'}。"
         )
         components: List[dict] = [
@@ -904,7 +1074,9 @@ class PthdtvCloud(_PluginBase):
                         f"临时目录清理：已删除 {int(stats.get('cleanup_deleted') or 0)} 次，"
                         f"按策略保留 {int(stats.get('cleanup_kept') or 0)} 次，"
                         f"清理异常 {int(stats.get('cleanup_errors') or 0)} 次；"
-                        f"云添加临时目录：{self._cloud_temp_dir or '未配置'}；待整理目录：{self._cloud_pending_dir or '未配置'}。"
+                        f"云添加临时目录：{self._cloud_temp_dir or '未配置'}；待整理目录：{self._cloud_pending_dir or '未配置'}；"
+                        f"SmartStrm 通知：成功 {int(stats.get('smartstrm_notified') or 0)} 次，"
+                        f"失败 {int(stats.get('smartstrm_failures') or 0)} 次。"
                     ),
                 },
             }
@@ -2733,6 +2905,197 @@ class PthdtvCloud(_PluginBase):
             )
         return removed
 
+    def _validate_smartstrm_config(self) -> str:
+        """校验 SmartStrm 联动配置，返回中文错误或空字符串。"""
+        if not self._smartstrm_enabled:
+            return ""
+        if self._smartstrm_path_map_error:
+            return self._smartstrm_path_map_error
+        if not self._smartstrm_path_map_entries and not self._smartstrm_task_name:
+            client = SmartStrmClient(self._smartstrm_webhook_url)
+            try:
+                url_error = client.validate()
+            finally:
+                client.close()
+            if url_error:
+                return url_error
+            return "已启用 SmartStrm 联动但未配置默认任务名或路径映射"
+        client = SmartStrmClient(self._smartstrm_webhook_url)
+        try:
+            return client.validate()
+        finally:
+            client.close()
+
+    def _create_smartstrm_client(self) -> SmartStrmClient:
+        """用当前配置创建 SmartStrm Webhook 客户端。"""
+        return SmartStrmClient(self._smartstrm_webhook_url)
+
+    @staticmethod
+    def _split_smartstrm_task_names(text: Any) -> List[str]:
+        """拆分逗号分隔的 SmartStrm 任务名。"""
+        return [
+            item.strip() for item in re.split(r"[,，]", str(text or ""))
+            if item.strip()
+        ]
+
+    def _resolve_smartstrm_tasks(self, target_path: str) -> List[str]:
+        """根据整理目标路径解析需要通知的 SmartStrm 任务名。"""
+        entries = self._smartstrm_path_map_entries or []
+        if entries:
+            normalized = _strip_storage_uri_prefix(target_path)
+            if not normalized:
+                return []
+            matches: List[Tuple[int, List[str]]] = []
+            for prefix, tasks in entries:
+                if normalized == prefix or normalized.startswith(prefix.rstrip("/") + "/"):
+                    matches.append((len(prefix), tasks))
+            if not matches:
+                return []
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return list(matches[0][1])
+        return self._split_smartstrm_task_names(self._smartstrm_task_name)
+
+    @staticmethod
+    def _extract_transfer_target_path(event: Event) -> str:
+        """从整理完成事件中读取整理后的目标路径。"""
+        data = getattr(event, "event_data", None)
+        if data is None:
+            return ""
+
+        def get_value(obj: Any, key: str) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key)
+            return getattr(obj, key, None)
+
+        for container in (data, get_value(data, "transferinfo")):
+            if container is None:
+                continue
+            for key in ("target_item", "target_diritem"):
+                item = get_value(container, key)
+                if item is None:
+                    continue
+                path = get_value(item, "path")
+                if path:
+                    return str(path)
+        return ""
+
+    @staticmethod
+    def _extract_transfer_title(event: Event, fallback_path: str = "") -> str:
+        """从整理完成事件中提取媒体标题，用于数据页记录。"""
+        data = getattr(event, "event_data", None)
+
+        def get_value(obj: Any, key: str) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key)
+            return getattr(obj, key, None)
+
+        if data is not None:
+            for container_key in ("mediainfo", "meta"):
+                container = get_value(data, container_key)
+                if container is None:
+                    continue
+                title = get_value(container, "title") or get_value(container, "name")
+                if title:
+                    return str(title)
+            transferinfo = get_value(data, "transferinfo")
+            if transferinfo is not None:
+                for key in ("target_diritem", "target_item", "fileitem"):
+                    item = get_value(transferinfo, key)
+                    if item is not None:
+                        name = get_value(item, "name") or posixpath.basename(str(get_value(item, "path") or ""))
+                        if name:
+                            return str(name)
+        base = posixpath.basename(str(fallback_path or "").rstrip("/"))
+        return base or "整理任务"
+
+    @staticmethod
+    def _is_subtitle_transfer_event(event: Event) -> bool:
+        """字幕/音频整理事件不重复触发 SmartStrm 任务。"""
+        event_type = str(getattr(event, "event_type", "") or "")
+        data = getattr(event, "event_data", None)
+        if not event_type and isinstance(data, dict):
+            event_type = str(data.get("event_type") or "")
+        event_type = event_type.lower()
+        return "subtitle" in event_type or "audio" in event_type
+
+    def _record_smartstrm_event(self, title: str, status: str, detail: str) -> None:
+        """记录 SmartStrm 通知结果并更新统计。"""
+        with self._stats_lock:
+            stats = self._stats
+            now = datetime.now()
+            if status == "smartstrm_notified":
+                stats["smartstrm_notified"] = int(stats.get("smartstrm_notified") or 0) + 1
+            elif status == "smartstrm_failed":
+                stats["smartstrm_failures"] = int(stats.get("smartstrm_failures") or 0) + 1
+            recent = stats.setdefault("recent_cloud", [])
+            recent.insert(0, {
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title,
+                "status": status,
+                "detail": self._safe_error(detail),
+            })
+            del recent[20:]
+            self._save_stats()
+
+    def _notify_smartstrm_for_transfer(self, event: Event, source_path: str) -> None:
+        """本插件任务整理完成后通知 SmartStrm 执行对应任务生成 STRM。"""
+        if not self._smartstrm_enabled or self._is_subtitle_transfer_event(event):
+            return
+        title = self._extract_transfer_title(event, source_path)
+        config_error = self._validate_smartstrm_config()
+        if config_error:
+            self._record_smartstrm_event(title, "smartstrm_failed", config_error)
+            logger.warning(f"【{self.plugin_name}】SmartStrm 联动配置无效：{config_error}")
+            return
+        target_path = self._extract_transfer_target_path(event)
+        tasks = self._resolve_smartstrm_tasks(target_path)
+        if not tasks:
+            logger.debug(
+                f"【{self.plugin_name}】整理目标路径未匹配 SmartStrm 任务映射，跳过通知：{target_path or '未知'}"
+            )
+            return
+        ordered: List[str] = []
+        for task in tasks:
+            if task not in ordered:
+                ordered.append(task)
+        for task in ordered:
+            ok = False
+            last_error = ""
+            for attempt in range(SMARTSTRM_MAX_ATTEMPTS):
+                client: Optional[SmartStrmClient] = None
+                try:
+                    client = self._create_smartstrm_client()
+                    client.notify_task(
+                        task,
+                        delay=self._smartstrm_delay_seconds,
+                        debounce=self._smartstrm_debounce_seconds,
+                    )
+                    ok = True
+                    break
+                except SmartStrmError as exc:
+                    last_error = self._safe_error(exc.message)
+                except Exception as exc:
+                    last_error = self._safe_error(f"{type(exc).__name__}: {exc}")
+                finally:
+                    if client is not None:
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                if attempt + 1 < SMARTSTRM_MAX_ATTEMPTS:
+                    self._sleep(1.0)
+            if ok:
+                detail = (
+                    f"已通知 SmartStrm 任务：{task}"
+                    f"（延迟 {self._smartstrm_delay_seconds} 秒，防抖 {self._smartstrm_debounce_seconds} 秒）"
+                )
+                self._record_smartstrm_event(title, "smartstrm_notified", detail)
+                logger.info(f"【{self.plugin_name}】{detail}，目标：{target_path or source_path}")
+            else:
+                detail = f"通知 SmartStrm 任务 {task} 失败：{last_error or '未知错误'}"
+                self._record_smartstrm_event(title, "smartstrm_failed", detail)
+                logger.warning(f"【{self.plugin_name}】{detail}")
+
     @staticmethod
     def _extract_transfer_source_path(event: Event) -> str:
         """从整理完成事件中读取源文件路径。"""
@@ -2758,13 +3121,13 @@ class PthdtvCloud(_PluginBase):
 
     @_register_transfer_events
     def transfer_completed(self, event: Event) -> None:
-        """MP 整理完成后，自动清理待整理目录中不再含媒体/字幕的残留项。"""
+        """MP 整理完成后清理待整理目录残留，并按配置通知 SmartStrm 执行任务。"""
         if not self._enabled or not self._cloud_pending_dir:
             return
+        source_path = self._extract_transfer_source_path(event)
+        if not source_path or not _path_is_within(source_path, self._cloud_pending_dir):
+            return
         try:
-            source_path = self._extract_transfer_source_path(event)
-            if not source_path or not _path_is_within(source_path, self._cloud_pending_dir):
-                return
             storage = self._resolve_openlist_storage()
             client = self._create_openlist_client(storage)
             try:
@@ -2779,6 +3142,14 @@ class PthdtvCloud(_PluginBase):
                 f"【{self.plugin_name}】整理后清理待整理目录残留异常："
                 f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
             )
+        if self._smartstrm_enabled:
+            try:
+                self._notify_smartstrm_for_transfer(event, source_path)
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】SmartStrm 联动异常："
+                    f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+                )
 
     def _cleanup_task_dir(self, client: Any, task_name: str, *, delete: bool, phase: str) -> None:
         """按删除策略清理本次唯一临时子目录；清理异常只记录不阻断回退。"""
@@ -2999,10 +3370,22 @@ class PthdtvCloud(_PluginBase):
                     logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
                     return schemas.Response(success=False, message=message)
                 fallback_message = f"、回退下载器 {self._fallback_downloader} 可用、qB 下载目录 {self._qb_download_dir} 可读写"
+            smartstrm_message = ""
+            smartstrm_error = self._validate_smartstrm_config()
+            if smartstrm_error:
+                logger.warning(f"【{self.plugin_name}】连接测试失败：{smartstrm_error}")
+                return schemas.Response(success=False, message=f"配置校验失败：{smartstrm_error}")
+            if self._smartstrm_enabled:
+                task_desc = []
+                for prefix, tasks in self._smartstrm_path_map_entries:
+                    task_desc.append(f"{prefix}={'/'.join(tasks)}")
+                if not task_desc and self._smartstrm_task_name:
+                    task_desc.append(f"默认任务={'/'.join(self._split_smartstrm_task_names(self._smartstrm_task_name))}")
+                smartstrm_message = f"、SmartStrm 联动已配置（{'；'.join(task_desc)}）"
             logger.info("高清剧集网（云盘版）连接测试成功")
             return schemas.Response(
                 success=True,
-                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}",
+                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}{smartstrm_message}",
             )
         except OpenListError as exc:
             message = self._safe_error(exc.message)
@@ -3156,6 +3539,8 @@ class PthdtvCloud(_PluginBase):
             "fallback_uploaded": 0,
             "fallback_cleaned": 0,
             "fallback_errors": 0,
+            "smartstrm_notified": 0,
+            "smartstrm_failures": 0,
             "cleanup_deleted": 0,
             "cleanup_kept": 0,
             "cleanup_errors": 0,
@@ -3180,7 +3565,8 @@ class PthdtvCloud(_PluginBase):
                     "searches", "results", "downloads",
                     "cloud_attempts", "cloud_success", "cloud_timeout", "cloud_failed",
                     "fallback_downloads", "fallback_uploaded", "fallback_cleaned",
-                    "fallback_errors", "cleanup_deleted", "cleanup_kept", "cleanup_errors",
+                    "fallback_errors", "smartstrm_notified", "smartstrm_failures",
+                    "cleanup_deleted", "cleanup_kept", "cleanup_errors",
                 ):
                     stats[key] = _clamp_int(value, 0, 10 ** 9, 0)
                 elif key in ("last_search_at", "last_error"):
