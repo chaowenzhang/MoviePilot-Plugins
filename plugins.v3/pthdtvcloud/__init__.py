@@ -3184,8 +3184,6 @@ class PthdtvCloud(_PluginBase):
                 except OSError:
                     continue
                 size = cloud_size(cloud_dir, cloud_name)
-                if size <= 0:
-                    continue
                 entries.append({
                     "path": source_file,
                     "cloud_dir": cloud_dir,
@@ -3196,7 +3194,10 @@ class PthdtvCloud(_PluginBase):
                 })
             if len(entries) < 2:
                 continue
-            keeper = max(entries, key=lambda item: (item["size"], item["mtime"], str(item["path"])))
+            available = [item for item in entries if item["size"] > 0]
+            if not available:
+                continue
+            keeper = max(available, key=lambda item: (item["size"], item["mtime"], str(item["path"])))
             losers = [item for item in entries if item is not keeper]
             keeper_content = keeper["content"]
 
@@ -3240,8 +3241,11 @@ class PthdtvCloud(_PluginBase):
 
             for loser in losers:
                 if (
-                    loser["cloud_dir"] != keeper["cloud_dir"]
-                    or loser["cloud_name"] != keeper["cloud_name"]
+                    loser["size"] > 0
+                    and (
+                        loser["cloud_dir"] != keeper["cloud_dir"]
+                        or loser["cloud_name"] != keeper["cloud_name"]
+                    )
                 ):
                     try:
                         client.remove(loser["cloud_dir"], [loser["cloud_name"]])
@@ -3267,13 +3271,110 @@ class PthdtvCloud(_PluginBase):
             )
         return removed_sources, removed_clouds
 
+    def _cleanup_cloud_season_dir(self, cloud_dir: str, client: Any, items: Optional[List[Dict[str, Any]]] = None) -> int:
+        """在 OpenList 云端季目录按 SxxEyy 分组，保留体积最大的版本并删除低码率副本。"""
+        if items is None:
+            try:
+                items = client.fs_list(cloud_dir, refresh=True, missing_ok=True) or []
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】清理重复文件读取云端目录失败：{cloud_dir}，{self._safe_error(exc)}"
+                )
+                return 0
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for item in items:
+            if not isinstance(item, dict) or self._is_dir_item(item):
+                continue
+            name = str(item.get("name") or "").strip()
+            suffix = Path(name).suffix.lower()
+            if not name or suffix not in FALLBACK_VIDEO_EXTS:
+                continue
+            key = _episode_key_from_name(name)
+            if not key:
+                continue
+            try:
+                size = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size <= 0:
+                continue
+            raw_mtime = item.get("modified") or item.get("modify_time") or item.get("mtime") or ""
+            try:
+                mtime = float(raw_mtime) if raw_mtime not in ("", None) else 0.0
+            except (TypeError, ValueError):
+                mtime = 0.0
+            groups.setdefault(key, []).append({"name": name, "size": size, "mtime": mtime})
+        removed = 0
+        for key, entries in groups.items():
+            if len(entries) < 2:
+                continue
+            keeper = max(entries, key=lambda entry: (entry["size"], entry["mtime"], entry["name"]))
+            losers = [entry for entry in entries if entry is not keeper]
+            loser_names = [entry["name"] for entry in losers]
+            try:
+                client.remove(cloud_dir, loser_names)
+                removed += len(loser_names)
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】删除低码率云端文件失败：{loser_names}，{self._safe_error(exc)}"
+                )
+                continue
+            self._log_info(
+                f"【{self.plugin_name}】云端重复集清理 {key}：保留 {keeper['name']}"
+                f"（{keeper['size']} 字节），删除 {len(loser_names)} 个低码率副本",
+                level="standard",
+            )
+        return removed
+
+    def _cleanup_cloud_path(self, path_text: str, client: Any) -> int:
+        """清理 OpenList 云端路径（季目录/剧目目录/文件路径）中的同集低码率重复文件。"""
+        raw = _clean_config_path(path_text)
+        if not raw or not raw.startswith("/"):
+            return 0
+        base = raw.rstrip("/") or "/"
+        suffix = Path(base).suffix.lower()
+        if suffix in FALLBACK_VIDEO_EXTS or suffix == ".strm":
+            base = posixpath.dirname(base)
+        try:
+            if Path(base).exists():
+                return 0
+        except OSError:
+            pass
+        try:
+            items = client.fs_list(base, refresh=True, missing_ok=True)
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】清理重复文件读取云端路径失败：{base}，{self._safe_error(exc)}"
+            )
+            return 0
+        if items is None:
+            return 0
+        season_dirs: List[Tuple[str, Optional[List[Dict[str, Any]]]]] = []
+        dir_items = [
+            item for item in items
+            if isinstance(item, dict) and self._is_dir_item(item)
+            and re.match(r"(?i)^season\s*\d+$", str(item.get("name") or "").strip())
+        ]
+        if dir_items:
+            for item in dir_items:
+                name = str(item.get("name") or "").strip()
+                if name:
+                    season_dirs.append((posixpath.join(base, name), None))
+        else:
+            season_dirs.append((base, items))
+        removed = 0
+        for season_dir, season_items in season_dirs:
+            removed += self._cleanup_cloud_season_dir(season_dir, client, season_items)
+        return removed
+
     def _cleanup_duplicate_paths(self, paths: List[str], client: Any) -> Dict[str, int]:
-        """清理多个路径下的同集重复文件。"""
+        """清理多个路径下的同集重复文件；本地媒体库优先走 links/source 联动清理，否则走 OpenList 云端清理。"""
         removed_sources = 0
         removed_clouds = 0
         seen: set[Tuple[str, str]] = set()
         for path_text in paths:
-            for links_dir, source_dir in self._season_paths_for_cleanup(path_text):
+            pairs = self._season_paths_for_cleanup(path_text)
+            for links_dir, source_dir in pairs:
                 pair_key = (str(links_dir), str(source_dir))
                 if pair_key in seen:
                     continue
@@ -3281,16 +3382,20 @@ class PthdtvCloud(_PluginBase):
                 sources, clouds = self._cleanup_duplicate_pair(links_dir, source_dir, client)
                 removed_sources += sources
                 removed_clouds += clouds
+            if not pairs:
+                removed_clouds += self._cleanup_cloud_path(path_text, client)
         return {"removed_sources": removed_sources, "removed_clouds": removed_clouds}
 
     def _cleanup_after_transfer(self, target_path: str) -> None:
         """整理完成后自动清理同集低码率重复文件。"""
         if not self._enabled or not self._cleanup_duplicates or not target_path:
             return
+        raw_target = _clean_config_path(target_path)
         pairs = self._season_paths_for_cleanup(target_path)
-        if not pairs:
+        tv_path = "/电视剧/" in raw_target or "/电视/" in raw_target
+        if not pairs and not tv_path:
             return
-        if not any("/电视剧/" in str(links_dir) or "/电视剧/" in str(source_dir) for links_dir, source_dir in pairs):
+        if pairs and not any("/电视剧/" in str(links_dir) or "/电视剧/" in str(source_dir) for links_dir, source_dir in pairs):
             return
         try:
             with self._cleanup_lock:
@@ -3303,11 +3408,12 @@ class PthdtvCloud(_PluginBase):
                         client.close()
                     except Exception:
                         pass
-            removed = int(summary.get("removed_sources") or 0)
-            if removed:
+            removed_sources = int(summary.get("removed_sources") or 0)
+            removed_clouds = int(summary.get("removed_clouds") or 0)
+            if removed_sources or removed_clouds:
                 self._log_info(
-                    f"【{self.plugin_name}】整理后自动清理低码率重复文件 {removed} 个"
-                    f"（云端 {int(summary.get('removed_clouds') or 0)} 个）",
+                    f"【{self.plugin_name}】整理后自动清理低码率重复文件：源文件 {removed_sources} 个，"
+                    f"云端 {removed_clouds} 个",
                     level="simple",
                 )
         except Exception as exc:
@@ -3710,11 +3816,12 @@ class PthdtvCloud(_PluginBase):
                         client.close()
                     except Exception:
                         pass
-            removed = int(summary.get("removed_sources") or 0)
-            if removed:
+            removed_sources = int(summary.get("removed_sources") or 0)
+            removed_clouds = int(summary.get("removed_clouds") or 0)
+            if removed_sources or removed_clouds:
                 message = (
-                    f"已清理 {removed} 个低码率重复文件"
-                    f"（删除云端文件 {int(summary.get('removed_clouds') or 0)} 个）"
+                    f"已清理低码率重复文件：本地源文件 {removed_sources} 个，"
+                    f"云端文件 {removed_clouds} 个"
                 )
                 self._log_info(f"【{self.plugin_name}】{message}", level="simple")
             else:
