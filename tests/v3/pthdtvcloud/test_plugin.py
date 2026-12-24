@@ -744,7 +744,7 @@ def test_cloud_success_payload_move_cleanup_and_no_fallback(monkeypatch):
         downloader="qb",
         custom_words="foo => bar",
     )
-    assert result and len(result) == 4 and result[1] is None and result[2] is None
+    assert result and len(result) == 4 and result[1] == parse_torrent_bytes(content).info_hash and result[2] is None
     assert "云收藏成功" in result[3]
     assert fake_client.closed is True
     assert len(fake_client.add_calls) == 1
@@ -783,7 +783,7 @@ def test_signed_url_priority_magnet_degrade_and_retry(monkeypatch):
     signed_url = "https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent?tid=1&exp=1&token=sig"
     plugin._cache_signed_url(tid="1", info_hash=meta.info_hash, url=signed_url)
     result = plugin.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin))
-    assert result and result[1] is None
+    assert result and result[1] is not None
     assert fake_client.add_calls[0]["urls"] == [signed_url]
 
     # 2) 回调基础地址是回环地址时签名 URL 不可供 OpenList 使用，自动降级 magnet
@@ -795,7 +795,7 @@ def test_signed_url_priority_magnet_degrade_and_retry(monkeypatch):
         fake_client=loopback_client,
     )
     result2 = plugin2.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin2))
-    assert result2 and result2[1] is None
+    assert result2 and result2[1] is not None
     assert loopback_client.add_calls[0]["urls"][0].startswith("magnet:?")
 
     # 3) 签名 URL 添加失败时降级 magnet 重试并成功
@@ -805,7 +805,7 @@ def test_signed_url_priority_magnet_degrade_and_retry(monkeypatch):
     plugin3 = _make_plugin(monkeypatch, fake_client=retry_client)
     plugin3._cache_signed_url(info_hash=meta.info_hash, url="https://mp.example.test/api/v1/plugin/PthdtvCloud/torrent?tid=1")
     result3 = plugin3.download(content=content, download_dir=Path("/d"), cookie=_own_cookie(plugin3))
-    assert result3 and result3[1] is None
+    assert result3 and result3[1] is not None
     assert len(retry_client.add_calls) == 2
     assert retry_client.add_calls[0]["urls"][0].startswith("https://mp.example.test/")
     assert retry_client.add_calls[1]["urls"][0].startswith("magnet:?")
@@ -917,7 +917,10 @@ def test_delete_policy_matrix_success_and_failure(monkeypatch, policy, outcome):
     result = plugin.download(
         content=_torrent_bytes(size=1024), download_dir=Path("/d"), cookie=_own_cookie(plugin)
     )
-    assert result and result[1] is None
+    if outcome == "success":
+        assert result and result[1] is not None
+    else:
+        assert result and result[1] is None
     should_delete = (
         policy in ("delete_on_upload_succeed", "delete_always")
         if outcome == "success"

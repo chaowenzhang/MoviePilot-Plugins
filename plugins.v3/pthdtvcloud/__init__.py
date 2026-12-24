@@ -188,7 +188,7 @@ class PthdtvCloud(_PluginBase):
         "完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -1225,9 +1225,13 @@ class PthdtvCloud(_PluginBase):
             detail = str(cloud_result.get("detail") or "文件已移动到待整理目录")
             self._record_cloud_outcome("success", title, detail)
             logger.info(f"【{self.plugin_name}】云收藏成功：{title}，{detail}")
-            # MP v3.3.9 的 download 契约按 FIRST_NON_EMPTY 聚合；返回非空四元组且不带
-            # 种子 hash，既阻止继续调用宿主默认下载器，也不会写出虚假的下载器任务记录。
-            return (None, None, None, f"云收藏成功：{detail}")
+            # MP v3.3.9 只把带非空 hash 的结果视为受理成功。返回种子的真实 info_hash，
+            # 让 MP 生成下载历史并停止尝试同集的其它候选；首项为 None 表示未提交本地下载器。
+            download_hash = (meta.info_hash if meta else "") or self._content_info_hash(content)
+            if not download_hash:
+                raw = self._content_bytes(content) or str(content).encode("utf-8", "ignore")
+                download_hash = hashlib.sha1(raw).hexdigest()
+            return (None, download_hash, None, f"云收藏成功：{detail}")
         timed_out = bool(cloud_result.get("timeout"))
         status = "timeout" if timed_out else "failed"
         reason = str(cloud_result.get("reason") or ("云收藏超时" if timed_out else "云收藏失败"))

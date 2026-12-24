@@ -20,12 +20,13 @@
     "name": "高清剧集网（云盘版）",
     "description": "高清剧集网搜索来源，优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，完成后移动到待整理目录，失败或超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。",
     "labels": "站点",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "Pthdtv.png",
     "author": "chaowenzhang",
     "level": 1,
     "system_version": ">=3.3.0",
     "history": {
+      "v1.0.2": "云收藏成功时返回种子 info_hash，让 MoviePilot 按受理成功结算并停止尝试同集其它候选，避免重复云收藏。",
       "v1.0.1": "修复宿主传入规范化 Cookie 时云收藏下载未被接管的问题，改为识别站点 Cookie 前缀。",
       "v1.0.0": "首次发布：高清剧集网搜索 + OpenList 云收藏（GuangYaPan）+ 待整理目录移动 + 删除策略清理 + 可选回退本地下载器。"
     }
