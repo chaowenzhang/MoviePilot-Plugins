@@ -2315,3 +2315,59 @@ def test_cleanup_duplicate_pair_keeps_larger_bitrate_and_fixes_link(monkeypatch,
     assert client.remove_calls == [
         {"dir": "/cloud/show", "names": ["剧名 - S01E01 - 第 1 集.mkv"]}
     ]
+
+
+def test_cleanup_cloud_season_dir_keeps_largest_and_removes_lower(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/show/Season 1": [
+            {"name": "Show - S01E01 - 旧版.mkv", "size": 5000, "modified": "2026-12-22 08:25:52"},
+            {"name": "Show - S01E01 - 新版.mkv", "size": 3000, "modified": "2026-12-24 18:07:21"},
+            {"name": "Show - S01E02 - 第 2 集.mkv", "size": 4000, "modified": "2026-12-24 18:07:21"},
+        ],
+    }
+    removed = plugin._cleanup_cloud_season_dir("/cloud/show/Season 1", client)
+    assert removed == 1
+    assert client.remove_calls == [{"dir": "/cloud/show/Season 1", "names": ["Show - S01E01 - 新版.mkv"]}]
+    assert [item["name"] for item in client.files["/cloud/show/Season 1"]] == [
+        "Show - S01E01 - 旧版.mkv", "Show - S01E02 - 第 2 集.mkv"
+    ]
+
+
+def test_cleanup_cloud_path_detects_season_and_handles_direct_file_path(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/show/Season 1": [
+            {"name": "Show - S01E01 - A.mkv", "size": 2000},
+            {"name": "Show - S01E01 - B.mkv", "size": 1000},
+        ],
+    }
+    assert plugin._cleanup_cloud_path("/cloud/show/Season 1/Show - S01E01 - B.mkv", client) == 1
+    assert client.remove_calls == [{"dir": "/cloud/show/Season 1", "names": ["Show - S01E01 - B.mkv"]}]
+
+
+def test_cleanup_duplicate_pair_fixes_link_when_cloud_file_already_missing(monkeypatch, tmp_path):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    links_dir = tmp_path / "links" / "Season 1"
+    source_dir = tmp_path / "source" / "Season 1"
+    links_dir.mkdir(parents=True)
+    source_dir.mkdir(parents=True)
+    old_source = source_dir / "剧名 - S01E01 - 旧标题.(mkv).strm"
+    new_source = source_dir / "剧名 - S01E01 - 第 1 集.(mkv).strm"
+    old_content = "http://openlist.example/d/cloud/show/剧名 - S01E01 - 旧标题.mkv"
+    new_content = "http://openlist.example/d/cloud/show/剧名 - S01E01 - 第 1 集.mkv"
+    old_source.write_text(old_content + "\n", encoding="utf-8")
+    new_source.write_text(new_content + "\n", encoding="utf-8")
+    link = links_dir / "剧名 - S01E01 - 第 1 集.strm"
+    link.write_text(new_content + "\n", encoding="utf-8")
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/show": [{"name": "剧名 - S01E01 - 旧标题.mkv", "size": 5000}],
+    }
+    removed_sources, removed_clouds = plugin._cleanup_duplicate_pair(links_dir, source_dir, client)
+    assert removed_sources == 1 and removed_clouds == 0
+    assert old_source.exists() and not new_source.exists()
+    assert link.read_text(encoding="utf-8").strip() == old_content
+    assert client.remove_calls == []
