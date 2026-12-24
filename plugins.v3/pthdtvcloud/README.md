@@ -54,6 +54,7 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 | `cloud_poll_seconds` | 轮询间隔（秒）；OpenList 状态约有 10 秒缓存，可按需调整 | `5` |
 | `fallback_downloader` | 可选回退下载器实例名；留空表示失败/超时后不再提交 MoviePilot 下载器；选择后失败/超时调用该下载器下载到专用目录，完成后自动上传待整理目录并清理下载器任务 | 空 |
 | `qb_download_dir` | 使用回退下载器时必填；MoviePilot 与下载器容器共享的本地下载目录（如 `/strm/pthdtvcloud`）。插件只监控该目录下自己创建的 `pthdtv-<timestamp>-<随机>` 任务子目录；不要给此目录配置 MoviePilot 目录监控 | 空 |
+| `cleanup_duplicates` | 启用整理完成后自动清理同集低码率重复文件：按 `SxxEyy` 分组，保留单集体积更大的版本，删除云端低码率文件与本地旧 `.strm`，并把 Emby `links` 下的 `.strm` 指向保留版本 | 开启 |
 | `smartstrm_enabled` | 启用整理完成后联动 SmartStrm | 关闭 |
 | `smartstrm_webhook_url` | SmartStrm 系统设置 → Webhook 中的完整 Webhook 地址（含 `/webhook/<token>`，属敏感凭据，日志/错误不输出） | 空 |
 | `smartstrm_task_name` | SmartStrm 默认任务名；路径映射未匹配或未配置映射时使用，多个任务名可用逗号分隔 | 空 |
@@ -96,6 +97,12 @@ MoviePilot V3 独立插件：沿用高清剧集网（pthdtv）的登录搜索、
 - `qb_download_dir` 必须是 MoviePilot 与 qB 容器都能访问的同一物理目录（同一路径或各自挂载到同一物理路径；本插件按同一绝对路径传入 qB 并从本地读取上传）；
 - `cloud_temp_dir`、`cloud_pending_dir` 仍需配置合法且互不嵌套；
 - 上传失败会删除本次临时半成品并保留 qB 任务与本地文件重试，重试 3 次仍失败标记失败；qB 任务超时/异常只标记失败，不自动删除文件。
+
+## 高码率优先与洗版重复清理
+
+- 搜索返回的资源会按标题中的集数范围与种子体积计算单集平均体积，并添加 `PTHDTV_BITRATE_4/3/2/1/0` 标签（4 档最高）。可在 MoviePilot 自定义规则中添加匹配 `labels` 的规则（如 `BITRATE4` 匹配 `PTHDTV_BITRATE_4`），再在剧集画质规则组里按 `4K & HDR & BITRATE4 > 4K & HDR & BITRATE3 ...` 排列，避免低码率 50fps 覆盖高码率 HDR。
+- 整理完成后（`TransferComplete`）自动扫描对应季目录的新旧源 `.strm`，按 `SxxEyy` 分组比较云端文件体积：保留体积更大的版本，删除低码率云端文件与旧源 `.strm`，并将 `links` 下对应 `.strm` 修正为指向保留版本。仅处理电视剧媒体库，无法确认云端体积时跳过，不误删。
+- 可通过插件 API `POST /api/v1/plugin/PthdtvCloud/cleanup-duplicates` 手动清理指定季目录，JSON 支持 `{"path": "/media/strm/links/电视剧/.../Season 1"}` 或 `{"paths": [...]}`。清理开关 `cleanup_duplicates` 默认开启。
 
 ## SmartStrm 整理后联动
 
