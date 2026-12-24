@@ -415,6 +415,8 @@ def _new_plugin() -> PthdtvCloud:
     plugin._smartstrm_path_map_error = ""
     plugin._smartstrm_delay_seconds = 0
     plugin._smartstrm_debounce_seconds = 60
+    plugin._cleanup_duplicates = True
+    plugin._cleanup_lock = threading.RLock()
     plugin._owned_cookies = set()
     plugin._owned_hashes = set()
     plugin._url_cache_lock = threading.RLock()
@@ -572,6 +574,7 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_poll_seconds": 5,
         "fallback_downloader": "",
         "qb_download_dir": "",
+        "cleanup_duplicates": True,
         "smartstrm_enabled": False,
         "smartstrm_webhook_url": "",
         "smartstrm_task_name": "",
@@ -1317,7 +1320,8 @@ def test_search_lazy_url_cache_stats_and_log_redaction(monkeypatch):
     torrent = results[0]
     assert torrent.site_name == "高清剧集网"
     assert "/api/v1/plugin/PthdtvCloud/torrent/214656.torrent?" in torrent.enclosure
-    assert torrent.labels == ["高清剧集网（云盘版）"]
+    assert torrent.labels[0] == "高清剧集网（云盘版）"
+    assert all(label == "高清剧集网（云盘版）" or label.startswith("PTHDTV_BITRATE_") for label in torrent.labels)
     assert torrent.title.startswith("庆余年.第二季")
     assert torrent.size == 2 * 1024 ** 3
     assert torrent.site_cookie == "oefx_2132_sid=abc123; oefx_2132_auth=xyz"
@@ -2270,3 +2274,44 @@ def test_log_level_switch_gates_info_and_debug(monkeypatch):
     plugin._log_debug("debug-line")
     assert len(records["info"]) == 1
     assert records["debug"] == ["debug-line"]
+
+
+def test_episode_bitrate_labels():
+    assert pthdtvcloud_mod._estimate_episode_count("新聊斋[第01-19集][国语]") == 19
+    assert pthdtvcloud_mod._estimate_episode_count("新聊斋[第20集][国语]") == 1
+    assert pthdtvcloud_mod._estimate_episode_count("剧名 S02E03-E04 4K") == 2
+    assert pthdtvcloud_mod._episode_bitrate_label("新聊斋[第01-19集]", "", 29.37 * 1024 ** 3) == "PTHDTV_BITRATE_1"
+    assert pthdtvcloud_mod._episode_bitrate_label("新聊斋[第01-16集]", "", 71.28 * 1024 ** 3) == "PTHDTV_BITRATE_4"
+    assert pthdtvcloud_mod._episode_bitrate_label("广州风云[第01-04集]", "", 17.2 * 1024 ** 3) == "PTHDTV_BITRATE_4"
+    assert pthdtvcloud_mod._episode_bitrate_label("广州风云[第01-04集]", "", 10.42 * 1024 ** 3) == "PTHDTV_BITRATE_3"
+
+
+def test_cleanup_duplicate_pair_keeps_larger_bitrate_and_fixes_link(monkeypatch, tmp_path):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    links_dir = tmp_path / "links" / "Season 1"
+    source_dir = tmp_path / "source" / "Season 1"
+    links_dir.mkdir(parents=True)
+    source_dir.mkdir(parents=True)
+    old_source = source_dir / "剧名 - S01E01 - 旧标题.(mkv).strm"
+    new_source = source_dir / "剧名 - S01E01 - 第 1 集.(mkv).strm"
+    old_content = "http://openlist.example/d/cloud/show/剧名 - S01E01 - 旧标题.mkv"
+    new_content = "http://openlist.example/d/cloud/show/剧名 - S01E01 - 第 1 集.mkv"
+    old_source.write_text(old_content + "\n", encoding="utf-8")
+    new_source.write_text(new_content + "\n", encoding="utf-8")
+    link = links_dir / "剧名 - S01E01 - 第 1 集.strm"
+    link.write_text(new_content + "\n", encoding="utf-8")
+    client = FakeOpenListClient()
+    client.files = {
+        "/cloud/show": [
+            {"name": "剧名 - S01E01 - 旧标题.mkv", "size": 5000},
+            {"name": "剧名 - S01E01 - 第 1 集.mkv", "size": 3000},
+        ],
+    }
+    removed_sources, removed_clouds = plugin._cleanup_duplicate_pair(links_dir, source_dir, client)
+    assert removed_sources == 1
+    assert removed_clouds == 1
+    assert old_source.exists() and not new_source.exists()
+    assert link.read_text(encoding="utf-8").strip() == old_content
+    assert client.remove_calls == [
+        {"dir": "/cloud/show", "names": ["剧名 - S01E01 - 第 1 集.mkv"]}
+    ]
