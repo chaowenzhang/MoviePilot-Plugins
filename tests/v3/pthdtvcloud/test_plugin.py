@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
 import posixpath
 import re
@@ -12,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import pytest
 
@@ -23,6 +25,14 @@ if str(PLUGINS_V3) not in sys.path:
 import pthdtvcloud as pthdtvcloud_mod  # noqa: E402
 from pthdtvcloud import DELETE_POLICIES, PthdtvCloud  # noqa: E402
 from pthdtvcloud.bt_torrent import parse_torrent_bytes  # noqa: E402
+from pthdtvcloud.father_mapping import ALL_FATHER_MAPPINGS, lookup_father_mapping  # noqa: E402
+from pthdtvcloud.father_matcher import (  # noqa: E402
+    FATHER_COOKIE_MARKER,
+    FATHER_LABEL,
+    FATHER_SITE_NAME,
+    evaluate_father_magnet,
+    resolve_father_mapping,
+)
 from pthdtvcloud.openlist import OpenListClient, OpenListError, normalize_api_root, redact_text  # noqa: E402
 from app.schemas.types import MediaType  # noqa: E402
 
@@ -417,6 +427,12 @@ def _new_plugin() -> PthdtvCloud:
     plugin._smartstrm_debounce_seconds = 60
     plugin._cleanup_duplicates = True
     plugin._cleanup_lock = threading.RLock()
+    plugin._jiaofu_enabled = False
+    plugin._jiaofu_host = pthdtvcloud_mod.DEFAULT_JIAOFU_HOST
+    plugin._jiaofu_username = ""
+    plugin._jiaofu_password = ""
+    plugin._jiaofu_client = None
+    plugin._jiaofu_client_lock = threading.RLock()
     plugin._owned_cookies = set()
     plugin._owned_hashes = set()
     plugin._url_cache_lock = threading.RLock()
@@ -574,6 +590,10 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         "cloud_poll_seconds": 5,
         "fallback_downloader": "",
         "qb_download_dir": "",
+        "jiaofu_enabled": False,
+        "jiaofu_host": pthdtvcloud_mod.DEFAULT_JIAOFU_HOST,
+        "jiaofu_username": "",
+        "jiaofu_password": "",
         "cleanup_duplicates": True,
         "smartstrm_enabled": False,
         "smartstrm_webhook_url": "",
@@ -640,6 +660,9 @@ def test_config_defaults_form_and_clamped_values(monkeypatch):
         ("/光鸭/strm/电影", ["电影", "电影2"]),
     ]
     assert plugin._openlist_storage == "alist-1"
+    assert plugin._jiaofu_enabled is False
+    assert plugin._jiaofu_host == pthdtvcloud_mod.DEFAULT_JIAOFU_HOST
+    assert plugin._jiaofu_username == "" and plugin._jiaofu_password == ""
 
 
 def test_cloud_path_validation_chinese_errors():
@@ -2371,3 +2394,1160 @@ def test_cleanup_duplicate_pair_fixes_link_when_cloud_file_already_missing(monke
     assert old_source.exists() and not new_source.exists()
     assert link.read_text(encoding="utf-8").strip() == old_content
     assert client.remove_calls == []
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0：标题规范化、MediaInfo 码率、失效磁力清理与冷却
+# ---------------------------------------------------------------------------
+def test_normalize_search_title_leading_cn_two_digit_season():
+    conflict = (
+        "乡村爱情15[高码版][第01-24集][国语中字]."
+        "Rural.Love.Story.S01.2023.2160p.WEB-DL.H265.60fps-XX 50.2GB"
+    )
+    assert pthdtvcloud_mod._normalize_search_title(conflict) == (
+        "乡村爱情 第15季[高码版][第01-24集][国语中字]."
+        "Rural.Love.Story.S15.2023.2160p.WEB-DL.H265.60fps-XX 50.2GB"
+    )
+    season_en = "乡村爱情15[高码版].Rural.Love.Story.Season 01.2023.2160p.WEB-DL"
+    assert pthdtvcloud_mod._normalize_search_title(season_en) == (
+        "乡村爱情 第15季[高码版].Rural.Love.Story.Season 15.2023.2160p.WEB-DL"
+    )
+    # 60 帧版本没有 Sxx/Season 明确季号，也要补上“第15季”开头
+    no_sxx = "乡村爱情15[高码版][第01-24集].Rural.Love.Story.60fps.2023.2160p.WEB-DL 50.2GB"
+    normalized_no_sxx = pthdtvcloud_mod._normalize_search_title(no_sxx)
+    assert normalized_no_sxx.startswith("乡村爱情 第15季[高码版]")
+    assert normalized_no_sxx == (
+        "乡村爱情 第15季[高码版][第01-24集].Rural.Love.Story.60fps.2023.2160p.WEB-DL 50.2GB"
+    )
+    # 与开头季号一致的显式季号保持原样
+    consistent = "乡村爱情15[高码版].Rural.Love.Story.S15.2023.2160p.WEB-DL"
+    assert pthdtvcloud_mod._normalize_search_title(consistent) == consistent
+    # 既有特殊情况保持不变：单数字分部后缀、年番、中文“第五季”
+    unchanged = [
+        "沧元图3[第107集][国语音轨].Cang.Yuan.Tu.S01.2023.2160p.WEB-DL",
+        "斗破苍穹.年番1[第01集].Battle.Through.the.Heavens.S01.2023",
+        "完美世界.第五季[第01集].Perfect.World.S01.2023",
+    ]
+    for title in unchanged:
+        assert pthdtvcloud_mod._normalize_search_title(title) == title
+
+
+def test_search_normalizes_leading_season_title_without_extra_thread(monkeypatch):
+    class _Client(FakeBtClient):
+        def __init__(self):
+            super().__init__()
+            self.thread_calls = []
+
+        def search(self, keyword, page=1):
+            return {
+                "items": [{
+                    "tid": 3001,
+                    "title": (
+                        "乡村爱情15[高码版][第01-24集][国语中字]."
+                        "Rural.Love.Story.S01.2023.2160p.WEB-DL.H265.60fps-XX 50.2GB"
+                    ),
+                    "date": "2026-12-24 10:00",
+                }],
+                "total": 1,
+                "page_count": 1,
+            }
+
+        def get_thread(self, tid):
+            self.thread_calls.append(tid)
+            raise AssertionError("标题已含画质/体积时不应额外抓帖")
+
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    client = _Client()
+    plugin._client = client
+    plugin._logged_in = True
+    results = plugin.search_torrents(site={}, keyword="乡村爱情", mtype=MediaType.TV, page=0)
+    assert len(results) == 1
+    assert client.thread_calls == []
+    assert results[0].title.startswith("乡村爱情 第15季[高码版]")
+    assert "Rural.Love.Story.S15.2023" in results[0].title
+    assert "乡村爱情15" not in results[0].title
+
+
+def test_mediainfo_bitrate_parser_prefers_video_over_overall():
+    text = (
+        "General\nOverall bit rate : 20.5 Mb/s\n"
+        "Video\nFormat : HEVC\nBit rate : 6 130 kb/s\n"
+        "Audio\nFormat : AAC\nBit rate : 192 kb/s"
+    )
+    parsed = pthdtvcloud_mod.parse_mediainfo_bitrate(text)
+    assert parsed["video_bitrate_bps"] == 6_130_000
+    assert parsed["overall_bitrate_bps"] == 20_500_000
+    assert parsed["bitrate_bps"] == 6_130_000
+
+    low_video_high_overall = (
+        "Overall bit rate : 20.0 Mb/s\nVideo\nBit rate : 950 kb/s"
+    )
+    low = pthdtvcloud_mod.parse_mediainfo_bitrate(low_video_high_overall)
+    assert low["video_bitrate_bps"] == 950_000
+    assert low["overall_bitrate_bps"] == 20_000_000
+    assert pthdtvcloud_mod._mediainfo_bitrate_label(low_video_high_overall) == "PTHDTV_BITRATE_1"
+
+    assert pthdtvcloud_mod.parse_mediainfo_bitrate("Bit rate : 19.8 Mb/s")["bitrate_bps"] == 19_800_000
+    assert pthdtvcloud_mod.parse_mediainfo_bitrate("Overall bit rate : 3.0 Mb/s")["bitrate_bps"] == 3_000_000
+    assert pthdtvcloud_mod.parse_mediainfo_bitrate("没有码率信息")["bitrate_bps"] is None
+    assert pthdtvcloud_mod._mediainfo_bitrate_label("没有码率信息") == ""
+
+
+def test_search_uses_mediainfo_bitrate_when_thread_is_fetched(monkeypatch):
+    content = _torrent_bytes(name="Show.S01E01.1080p.WEB-DL.mkv", size=1024)
+
+    class _Client(FakeBtClient):
+        def __init__(self):
+            super().__init__()
+            self.thread_calls = []
+
+        def search(self, keyword, page=1):
+            return {
+                "items": [{
+                    "tid": 3002,
+                    "title": "测试剧[第01-02集] 1.00GB",
+                    "date": "2026-12-24 10:00",
+                }],
+                "total": 1,
+                "page_count": 1,
+            }
+
+        def get_thread(self, tid):
+            self.thread_calls.append(tid)
+            return {
+                "tid": tid,
+                "title": "测试剧[第01-02集] 1.00GB",
+                "content_text": (
+                    "General\nOverall bit rate : 20.0 Mb/s\n"
+                    "Video\nFormat : HEVC\nBit rate : 6 130 kb/s\n"
+                    "Audio\nFormat : AAC\nBit rate : 192 kb/s"
+                ),
+                "attachments": [{
+                    "aid": 11,
+                    "filename": "Show.1080p.torrent",
+                    "download_url": "https://site.example.test/forum.php?mod=attachment&aid=11",
+                }],
+            }
+
+        def download_torrent(self, tid, aid=None):
+            return content
+
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    client = _Client()
+    plugin._client = client
+    plugin._logged_in = True
+    results = plugin.search_torrents(site={}, keyword="测试剧", mtype=MediaType.TV, page=0)
+    assert len(results) == 1
+    assert client.thread_calls == [3002]
+    # 按体积/集数估算为 1GB / 2 集 ≈ 512MiB -> 档位 0；使用 MediaInfo 6130kbps 应为档位 4
+    assert "PTHDTV_BITRATE_4" in results[0].labels
+
+    class _LazyClient(_Client):
+        def search(self, keyword, page=1):
+            return {
+                "items": [{
+                    "tid": 3003,
+                    "title": "测试剧[第01-02集].Show.S01.2023.1080p.WEB-DL 1.00GB",
+                    "date": "2026-12-24 10:00",
+                }],
+                "total": 1,
+                "page_count": 1,
+            }
+
+    lazy = _LazyClient()
+    plugin._client = lazy
+    plugin._search_cache.clear()
+    lazy_results = plugin.search_torrents(site={}, keyword="测试剧2", mtype=MediaType.TV, page=0)
+    assert len(lazy_results) == 1
+    assert lazy.thread_calls == []
+    assert "PTHDTV_BITRATE_0" in lazy_results[0].labels
+
+
+def _invalid_fallback_setup(monkeypatch, tmp_path, *, torrent, module=None):
+    content = _torrent_bytes(name="Show.S01E15.2026.1080p.mkv", size=1024)
+    info_hash = parse_torrent_bytes(content).info_hash
+    torrent_for_module = torrent
+    if torrent_for_module is not None:
+        torrent_for_module.hash = info_hash
+    module = module or FakeDownloaderModule(
+        result=("qb", info_hash, "Original", "ok"),
+        torrents=[torrent_for_module] if torrent_for_module is not None else [],
+    )
+    if not module.result:
+        module.result = ("qb", info_hash, "Original", "ok")
+    plugin, module, client = _fallback_plugin(monkeypatch, tmp_path, module=module)
+    result = plugin.download(
+        content=content,
+        download_dir=Path("/downloads"),
+        cookie=_own_cookie(plugin),
+    )
+    assert result and result[1] == info_hash
+    task = plugin._load_fallback_tasks()[0]
+    task_dir = Path(task["task_dir"])
+    (task_dir / "Show.S01E15.2026.1080p.mkv").write_bytes(b"v" * 2048)
+    task_name = task["task_name"]
+    client.files["/cloud/temp"] = [{"name": task_name, "is_dir": True, "size": 0}]
+    client.files["/cloud/pending"] = [{"name": task_name, "is_dir": True, "size": 0}]
+    return plugin, module, client, content, info_hash, task, task_dir, task_name
+
+
+def test_fallback_no_progress_marks_invalid_cleans_and_cools_hash(monkeypatch, tmp_path):
+    info_placeholder = "0" * 40
+    torrent = SimpleNamespace(hash=info_placeholder, state="downloading", progress=50.0, dlspeed=200 * 1024)
+    plugin, module, client, content, info_hash, task, task_dir, task_name = _invalid_fallback_setup(
+        monkeypatch, tmp_path, torrent=torrent
+    )
+    now = time.time()
+    plugin._update_fallback_task(
+        info_hash,
+        last_progress=50.0,
+        last_progress_at=now - pthdtvcloud_mod.FALLBACK_NO_PROGRESS_SECONDS - 10,
+        slow_since=0.0,
+    )
+    plugin._process_fallback_tasks()
+
+    latest = plugin._get_fallback_task(info_hash)
+    assert latest["status"] == "failed"
+    assert "无进度" in latest["last_error"]
+    assert module.remove_calls == [{"hashs": info_hash, "delete_file": True, "downloader": "qb"}]
+    assert not task_dir.exists()
+    assert {"dir": "/cloud/temp", "names": [task_name]} in client.remove_calls
+    assert {"dir": "/cloud/pending", "names": [task_name]} in client.remove_calls
+    assert plugin._is_invalid_hash(info_hash) is True
+    assert info_hash in plugin.get_data("invalid_hashes")
+    assert plugin._stats["fallback_errors"] >= 1
+    assert info_hash[:12] in json.dumps(plugin.get_data("invalid_hashes"), ensure_ascii=False)
+
+    # download 入口快速拒绝冷却期同 hash 资源，不再请求 OpenList/回退下载器
+    add_count = len(client.add_calls)
+    module_download_count = len(module.calls)
+    rejected = plugin.download(content=content, download_dir=Path("/downloads"), cookie=_own_cookie(plugin))
+    assert rejected and len(rejected) == 4 and rejected[1] is None
+    assert "冷却" in rejected[3]
+    assert len(client.add_calls) == add_count
+    assert len(module.calls) == module_download_count
+
+    # 搜索结果跳过同 hash（即使搜索绕过缓存重新抓帖）
+    class _SearchClient(FakeBtClient):
+        def search(self, keyword, page=1):
+            return {
+                "items": [{"tid": 9001, "title": "测试剧[第01-02集]", "date": "2026-12-24 10:00"}],
+                "total": 1,
+                "page_count": 1,
+            }
+
+        def get_thread(self, tid):
+            return {
+                "tid": tid,
+                "title": "测试剧[第01-02集]",
+                "attachments": [{
+                    "aid": 1,
+                    "filename": "Show.torrent",
+                    "download_url": "https://site.example.test/forum.php?mod=attachment&aid=1",
+                }],
+            }
+
+        def download_torrent(self, tid, aid=None):
+            return content
+
+    plugin._client = _SearchClient()
+    plugin._logged_in = True
+    assert plugin.search_torrents(site={}, keyword="测试剧", mtype=MediaType.TV, page=0) == []
+
+    # 冷却过期后自动失效
+    records = plugin.get_data("invalid_hashes")
+    records[info_hash]["expires_at"] = time.time() - 1
+    plugin.save_data("invalid_hashes", records)
+    assert plugin._is_invalid_hash(info_hash) is False
+
+
+def test_fallback_slow_speed_marks_invalid_cleans_and_cools(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="0" * 40, state="downloading", progress=60.0, dlspeed=10 * 1024)
+    plugin, module, client, _content, info_hash, task, task_dir, task_name = _invalid_fallback_setup(
+        monkeypatch, tmp_path, torrent=torrent
+    )
+    now = time.time()
+    plugin._update_fallback_task(
+        info_hash,
+        last_progress=60.0,
+        last_progress_at=now,
+        slow_since=now - pthdtvcloud_mod.FALLBACK_SLOW_DURATION_SECONDS - 10,
+    )
+    plugin._process_fallback_tasks()
+    latest = plugin._get_fallback_task(info_hash)
+    assert latest["status"] == "failed"
+    assert "50 KB/s" in latest["last_error"] or "速度持续低于" in latest["last_error"]
+    assert module.remove_calls and module.remove_calls[0]["delete_file"] is True
+    assert not task_dir.exists()
+    assert {"dir": "/cloud/temp", "names": [task_name]} in client.remove_calls
+    assert plugin._is_invalid_hash(info_hash) is True
+
+
+def test_fallback_hard_timeout_marks_invalid_and_cleans(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="0" * 40, state="downloading", progress=80.0, dlspeed=200 * 1024)
+    plugin, module, client, _content, info_hash, task, task_dir, task_name = _invalid_fallback_setup(
+        monkeypatch, tmp_path, torrent=torrent
+    )
+    now = time.time()
+    plugin._update_fallback_task(
+        info_hash,
+        created_at=now - pthdtvcloud_mod.FALLBACK_TASK_TIMEOUT_SECONDS - 10,
+        last_progress=80.0,
+        last_progress_at=now,
+        slow_since=0.0,
+    )
+    plugin._process_fallback_tasks()
+    latest = plugin._get_fallback_task(info_hash)
+    assert latest["status"] == "failed"
+    assert "超时" in latest["last_error"]
+    assert module.remove_calls and module.remove_calls[0]["delete_file"] is True
+    assert not task_dir.exists()
+    assert plugin._is_invalid_hash(info_hash) is True
+
+
+def test_fallback_invalid_reason_redacts_credentials(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="0" * 40, state="downloading", progress=40.0)
+    plugin, module, client, _content, info_hash, task, task_dir, _task_name = _invalid_fallback_setup(
+        monkeypatch, tmp_path, torrent=torrent
+    )
+    raw_reason = (
+        "失效 password=secret-password user=tester "
+        "http://user:pass@secret-host/path?token=abc123"
+    )
+    plugin._invalidate_fallback_task(task, module, raw_reason)
+    latest = plugin._get_fallback_task(info_hash)
+    serialized = json.dumps({
+        "task": latest,
+        "invalid": plugin.get_data("invalid_hashes"),
+        "recent": plugin._stats.get("recent_cloud"),
+    }, ensure_ascii=False)
+    for secret in ("secret-password", "tester", "secret-host", "abc123", "user:pass"):
+        assert secret not in serialized
+    assert "失效" in latest["last_error"]
+    assert "<URL>" in serialized or "***" in serialized
+    assert not task_dir.exists()
+    assert plugin._is_invalid_hash(info_hash) is True
+
+
+def test_fallback_slow_recovery_resets_slow_since(monkeypatch, tmp_path):
+    torrent = SimpleNamespace(hash="0" * 40, state="downloading", progress=30.0, dlspeed=100 * 1024)
+    plugin, module, client, _content, info_hash, task, task_dir, _task_name = _invalid_fallback_setup(
+        monkeypatch, tmp_path, torrent=torrent
+    )
+    now = time.time()
+    plugin._update_fallback_task(
+        info_hash,
+        last_progress=30.0,
+        last_progress_at=now,
+        slow_since=now - 3600,
+    )
+    plugin._process_fallback_tasks()
+    latest = plugin._get_fallback_task(info_hash)
+    assert latest["status"] == "pending"
+    assert float(latest["slow_since"]) == 0.0
+    assert task_dir.exists()
+    assert module.remove_calls == []
+    assert plugin._stats["fallback_errors"] == 0
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0：教父磁力站映射、搜索合并、magnet 下载与配置
+# ---------------------------------------------------------------------------
+def _father_entry(title, info_hash="a" * 40, size=2 * 1024 ** 3, quality_labels=None):
+    return {
+        "info_hash": info_hash,
+        "magnet": f"magnet:?xt=urn:btih:{info_hash}&dn={info_hash}",
+        "title": title,
+        "size": size,
+        "quality_labels": list(quality_labels or []),
+        "seeders": 7,
+        "time": "2024-01-01",
+    }
+
+
+def _father_detail(mapping):
+    return {
+        "title": mapping.site_title,
+        "ename": mapping.site_ename,
+        "name": mapping.site_ename,
+        "year": mapping.year,
+        "status": mapping.site_status,
+    }
+
+
+def _evaluate_father(key, raw_title, **entry_kwargs):
+    mapping = lookup_father_mapping(*key)
+    assert mapping is not None, key
+    detail = _father_detail(mapping)
+    result, reason = evaluate_father_magnet(
+        mapping,
+        _father_entry(raw_title, **entry_kwargs),
+        detail=detail,
+    )
+    return result, reason, mapping
+
+
+def test_father_mapping_table_covers_all_verified_media_and_groups():
+    assert len(ALL_FATHER_MAPPINGS) == 129
+    keys = {(item.dir, item.father_id) for item in ALL_FATHER_MAPPINGS}
+    assert len(keys) == 129
+    for item in ALL_FATHER_MAPPINGS:
+        assert item.target_type in ("tv", "movie")
+        assert item.tmdb_id > 0
+        assert item.canonical_cn or item.canonical_en
+        assert 1900 <= item.year <= 2100
+        if item.target_type == "tv":
+            assert item.season is not None
+            assert item.episode_start is not None and item.episode_end is not None
+            assert 1 <= item.episode_start <= item.episode_end
+    # 乡村爱情副标题→季号
+    assert lookup_father_mapping("tv", "7lvJ").season == 8
+    assert lookup_father_mapping("tv", "qZor").season == 9
+    assert lookup_father_mapping("tv", "YkPY").season == 10
+    assert lookup_father_mapping("tv", "V94j").tmdb_id == 249359
+    # 斗破：真人/少年归来/动画三套独立 TMDB，动画含 S0/S1-S5 折算
+    assert lookup_father_mapping("tv", "KdYY").tmdb_id == 81500
+    assert lookup_father_mapping("tv", "3N82").tmdb_id == 241007
+    assert lookup_father_mapping("ac", "XyR8").season == 1
+    assert lookup_father_mapping("ac", "Ng43").season == 0
+    assert (lookup_father_mapping("ac", "Ng43").episode_start, lookup_father_mapping("ac", "Ng43").episode_end) == (3, 5)
+    assert (lookup_father_mapping("ac", "OkEd").episode_start, lookup_father_mapping("ac", "OkEd").episode_end) == (6, 18)
+    assert (lookup_father_mapping("ac", "GEvK").episode_start, lookup_father_mapping("ac", "GEvK").episode_end) == (1, 52)
+    assert (lookup_father_mapping("ac", "bQkO").episode_start, lookup_father_mapping("ac", "bQkO").episode_end) == (53, 105)
+    assert (lookup_father_mapping("ac", "YQjM").episode_start, lookup_father_mapping("ac", "YQjM").episode_end) == (106, 157)
+    assert (lookup_father_mapping("ac", "3QAn").episode_start, lookup_father_mapping("ac", "3QAn").episode_end) == (158, 209)
+    # 凡人真人/动画独立；各 cour 连续集号；年番4 限制 E177-E205
+    assert lookup_father_mapping("tv", "Z4wQ").tmdb_id == 243224
+    assert lookup_father_mapping("ac", "gOXb").tmdb_id == 106449
+    assert (lookup_father_mapping("ac", "gOXb").episode_start, lookup_father_mapping("ac", "gOXb").episode_end) == (1, 17)
+    assert (lookup_father_mapping("ac", "vNKG").episode_start, lookup_father_mapping("ac", "vNKG").episode_end) == (73, 124)
+    assert (lookup_father_mapping("ac", "Ybeo").episode_start, lookup_father_mapping("ac", "Ybeo").episode_end) == (177, 205)
+    assert lookup_father_mapping("ac", "Ybeo").clip_range is True
+    # 完美/遮天/沧元图/神墓范围与排除项
+    assert (lookup_father_mapping("ac", "lP5O").episode_start, lookup_father_mapping("ac", "lP5O").episode_end) == (27, 78)
+    assert lookup_father_mapping("ac", "rzoj").episode_end == 53
+    assert lookup_father_mapping("ac", "kVWD").needs_review is True
+    assert lookup_father_mapping("ac", "8EJw").needs_review is True
+    assert lookup_father_mapping("ac", "WWP9").needs_review is True
+    assert lookup_father_mapping("ac", "OAgR").season == 2
+    assert (lookup_father_mapping("ac", "OAgR").episode_start, lookup_father_mapping("ac", "OAgR").episode_end) == (1, 27)
+    assert lookup_father_mapping("ac", "xE6E").season == 3
+    # 三体三版
+    assert lookup_father_mapping("tv", "8ppX").tmdb_id == 204541
+    assert lookup_father_mapping("ac", "DJwP").tmdb_id == 97113
+    assert lookup_father_mapping("tv", "DDdl").tmdb_id == 108545
+    # 满江红电影 vs 1992 剧
+    movie = lookup_father_mapping("mv", "wKBn")
+    tv = lookup_father_mapping("tv", "5vqr")
+    assert movie.target_type == "movie" and movie.year == 2023 and movie.tmdb_id == 1066298
+    assert tv.target_type == "tv" and tv.year == 1992 and tv.season == 1
+    assert tv.episode_start == 1 and tv.episode_end == 6
+    # 电影系列
+    assert lookup_father_mapping("mv", "yX3p").tmdb_id == 238
+    assert lookup_father_mapping("mv", "Ob4P").tmdb_id == 240
+    assert lookup_father_mapping("mv", "n0Kz").tmdb_id == 242
+    assert lookup_father_mapping("mv", "LbBV").tmdb_id == 671
+    assert lookup_father_mapping("mv", "mXZE").tmdb_id == 120
+    assert lookup_father_mapping("mv", "kgyZ").tmdb_id == 299534
+    assert lookup_father_mapping("mv", "ZKpM").tmdb_id == 615453
+
+
+def test_father_title_normalization_and_filtering_report_regression_cases():
+    accepted = [
+        (
+            ("ac", "GEvK"),
+            "斗破苍穹 年番1[全52集]...Fights.Break.Sphere.S05.2022.1080p...",
+            "斗破苍穹 Fights Break Sphere (2017) S05E01-E52 1080p",
+        ),
+        (
+            ("ac", "GEvK"),
+            "斗破苍穹[第01-219集]...Fights.Break.Sphere.S01.2022.2160p...",
+            "斗破苍穹 Fights Break Sphere (2017) S05E01-E219 2160p",
+        ),
+        (
+            ("ac", "Ng43"),
+            "斗破苍穹 特别篇2[全3集]...Fights.Break.Sphere.SP.2019.S02.Complete... 2160p",
+            "斗破苍穹 (2017) S00E03-E05 2160p",
+        ),
+        (
+            ("ac", "OkEd"),
+            "[GM-Team][国漫][斗破苍穹三年之约][Fights Break Sphere SP3][2021][01-13 Fin] 2160p",
+            "斗破苍穹 (2017) S00E06-E18 2160p",
+        ),
+        (
+            ("ac", "XyR8"),
+            "[YMDR][斗破苍穹...「第01-12集完+2集特别篇」... 1080p",
+            "斗破苍穹 Fights Break Sphere (2017) S01E01-E12 1080p",
+        ),
+        (
+            ("tv", "4V6V"),
+            "乡村爱情[全30集]...Rural.Love.Story.S01.2006... 2160p",
+            "乡村爱情 Country Love (2006) S01E01-E30 2160p",
+        ),
+        (
+            ("tv", "7lvJ"),
+            "乡村爱情浪漫曲.2016.1080p.WEB-DL.x264.AAC-HQC",
+            "乡村爱情 Country Love (2006) S08E01-E65 1080p",
+        ),
+        (
+            ("tv", "a1EX"),
+            "乡村爱情15[高码版]...Rural.Love.Story.S01.2023... 2160p",
+            "乡村爱情 Country Love (2006) S15E01-E40 2160p",
+        ),
+        (
+            ("tv", "eNRQ"),
+            "乡村爱情16[全40集]...Rural.Love.Story.S16.2006... 1080p",
+            "乡村爱情 Country Love (2006) S16E01-E40 1080p",
+        ),
+        (
+            ("tv", "P6MP"),
+            "乡村爱情18[全40集]...Rural.Love.Story.S18.2006... 2160p",
+            "乡村爱情 Country Love (2006) S18E01-E40 2160p",
+        ),
+        (
+            ("tv", "V94j"),
+            "象牙山的好人们[全30集]...Good.Folks.of.Xiangya.Mountain.S01.2024... 2160p",
+            "象牙山的好人们 Good Folks of Xiangya Mountain (2024) S01E01-E30 2160p",
+        ),
+        (
+            ("ac", "vNKG"),
+            "凡人修仙传：星海飞驰篇[全56集]...A.Mortal's.Journey.S01.2020... 1080p",
+            "凡人修仙传 (2020) S01E73-E124 1080p",
+        ),
+        (
+            ("ac", "pwVW"),
+            "凡人修仙传.125-176.1080p.HD国语中字无水印.mkv",
+            "凡人修仙传 (2020) S01E125-E176 1080p",
+        ),
+        (
+            ("ac", "Ybeo"),
+            "凡人修仙传 年番4 第177-228集 2160p",
+            "凡人修仙传 (2020) S01E177-E205 2160p",
+        ),
+        (
+            ("ac", "lP5O"),
+            "[HuangSub]Perfect World Season 2 ENG [1080p]",
+            "完美世界 Perfect World (2021) S01E27-E78 1080p",
+        ),
+        (
+            ("ac", "xE6E"),
+            "神墓.年番[全52集]...Tomb.of.Fallen.Gods.S01.2025... 2160p",
+            "神墓 Tomb of Fallen Gods (2022) S03E01-E52 2160p",
+        ),
+        (
+            ("ac", "OAgR"),
+            "神墓.第二季[全27集]...Tomb.of.Fallen.Gods.S02.2024... 2160p",
+            "神墓 Tomb of Fallen Gods (2022) S02E01-E27 2160p",
+        ),
+        (
+            ("tv", "8ppX"),
+            "三体[全30集]...ThreeBody.S01.2023.2160p...",
+            "三体 Three-Body (2023) S01E01-E30 2160p",
+        ),
+        (
+            ("tv", "DDdl"),
+            "三体.第一季[全8集]...3.Body.Problem.S01.2024.2160p...",
+            "3 Body Problem (2024) S01E01-E08 2160p",
+        ),
+        (
+            ("tv", "Vl18"),
+            "权力的游戏.第八季[全6集]...Game.of.Thrones.S08.2019... 2160p",
+            "权力的游戏 Game of Thrones (2011) S08E01-E06 2160p",
+        ),
+        (
+            ("tv", "JgMn"),
+            "庆余年第一季_1080P_EP34-EP46",
+            "庆余年 Joy of Life (2019) S01E34-E46 1080p",
+        ),
+        (
+            ("tv", "RZZk"),
+            "庆余年 第二季全.全集打包.1080p.HD国语中字无水印.mp4",
+            "庆余年 Joy of Life (2019) S02E01-E36 1080p",
+        ),
+        (
+            ("tv", "pkMP"),
+            "The.Long.Season.2023.EP01-12 2160p",
+            "漫长的季节 The Long Season (2023) S01E01-E12 2160p",
+        ),
+        (
+            ("mv", "Ob4P"),
+            "教父2 The Godfather Part II (1974) 2160p",
+            "教父2 The Godfather Part II (1974) 2160p",
+        ),
+        (
+            ("mv", "m3vj"),
+            "Avengers - Age Of Ultron (2015) 2160P",
+            "复仇者联盟2：奥创纪元 Avengers: Age of Ultron (2015) 2160p",
+        ),
+        (
+            ("mv", "mXZE"),
+            "The Fellowship of the Ring (2001) 2160p",
+            "指环王1：护戒使者 The Lord of the Rings: The Fellowship of the Ring (2001) 2160p",
+        ),
+        (
+            ("mv", "kgyZ"),
+            "Avengers Endgame (2019) 2160p",
+            "复仇者联盟4：终局之战 Avengers: Endgame (2019) 2160p",
+        ),
+        (
+            ("mv", "jZX6"),
+            "流浪地球 The Wandering Earth (2019) 2160p",
+            "流浪地球 The Wandering Earth (2019) 2160p",
+        ),
+        (
+            ("mv", "ZKpM"),
+            "哪吒之魔童降世...Ne.Zha.2019.S01.2160p...",
+            "哪吒之魔童降世 Ne Zha (2019) 2160p",
+        ),
+        (
+            ("mv", "xvgB"),
+            "哪吒之魔童闹海[50帧率版本]...2025.2160p...",
+            "哪吒之魔童闹海 Ne Zha 2 (2025) 2160p",
+        ),
+        (
+            ("tv", "5vqr"),
+            "满江红-岳飞[全6集] 1080p",
+            "满江红-岳飞 (1992) S01E01-E06 1080p",
+        ),
+        (
+            ("mv", "PdaD"),
+            "Oppenheimer.2023.UHD.BluRay.2160p...",
+            "奥本海默 Oppenheimer (2023) 2160p",
+        ),
+    ]
+    for key, raw_title, expected in accepted:
+        result, reason, _mapping = _evaluate_father(key, raw_title)
+        assert result is not None, (key, raw_title, reason)
+        assert result["title"] == expected, (key, raw_title, result["title"], expected)
+        assert "原始磁力：" in result["description"]
+    # 副标题/特别篇/年番信息放 description
+    special2, _, _ = _evaluate_father(
+        ("ac", "Ng43"), "斗破苍穹 特别篇2[全3集]...Fights.Break.Sphere.SP.2019.S02.Complete... 2160p"
+    )
+    assert "特别篇2" in special2["description"] and "沙之澜歌" in special2["description"]
+    year1, _, _ = _evaluate_father(
+        ("ac", "GEvK"), "斗破苍穹 年番1[全52集]...Fights.Break.Sphere.S05.2022.1080p..."
+    )
+    assert "年番1" in year1["description"]
+    romance, _, _ = _evaluate_father(
+        ("tv", "7lvJ"), "乡村爱情浪漫曲.2016.1080p.WEB-DL.x264.AAC-HQC"
+    )
+    assert "乡村爱情浪漫曲" in romance["description"]
+    assert romance["description"].startswith("站点标题：")
+    assert romance["quality"] == "1080p"
+
+    rejected = [
+        (("ac", "XyR8"), "Battle.Through.The.Heavens.Complete.Series+Specials.S01E001-S05E126 2160p", "多季"),
+        (("ac", "WQK7"), "Wanmei Shijie (Perfect World) ep. 79-231 1080p", "越界"),
+        (("ac", "rzoj"), "遮天 年番1 E001-E074 1080p", "越界"),
+        (("tv", "8ppX"), "三体[全26集]...The.ThreeBody.Problem.I.S01.2024... 2160p", "周年"),
+        (("tv", "7l25"), "Stranger Things (2016) S01-S05 (1080p NF...", "多季"),
+        (("tv", "GDrg"), "Game of Thrones 2011 S01-S08 1080p ... 10-BIT H265", "多季"),
+        (("tv", "YkrX"), "The.Big.Bang.Theory.S01-S12 1080p", "多季"),
+        (("mv", "yX3p"), "The Godfather - Part II (1974) 2160p", "其它电影"),
+        (("mv", "yX3p"), "教父[共3部合集]...The.Godfather.Trilogy.1972-1990...", "合集"),
+        (("mv", "LbBV"), "哈利·波特与魔法石[共8部合集]...2001-2011...", "合集"),
+        (("mv", "mXZE"), "The lord of the Rings Trilogy (4K 2160 HDR BluRay AV1)", "合集"),
+        (("mv", "98jp"), "Avengers - Age Of Ultron (2015) 2160P", "其它电影"),
+        (("mv", "kgyZ"), "漫威电影IMAX全屏增强版[共13部合集]...", "合集"),
+        (("mv", "jZX6"), "流浪地球：飞跃2020特别版.4K.H265...", "排除版本"),
+        (("mv", "ZKpM"), "更多电视剧集首发下载请访问 高清剧集网官网", "广告"),
+    ]
+    for key, raw_title, expected_reason in rejected:
+        result, reason, _mapping = _evaluate_father(key, raw_title)
+        assert result is None, (key, raw_title, result)
+        assert expected_reason in reason, (key, raw_title, reason)
+    # needs_review media 不自动输出
+    for key in (("ac", "kVWD"), ("ac", "8EJw"), ("ac", "WWP9")):
+        result, reason, _mapping = _evaluate_father(key, "遮天 年番2[全53集] 1080p")
+        assert result is None
+        assert "待" in reason or "暂不自动" in reason
+
+
+def test_father_conservative_fallback_only_for_unambiguous_media():
+    mapping, reason = resolve_father_mapping(
+        "tv",
+        "Z999",
+        detail={
+            "title": "某剧 第二季",
+            "ename": "某剧2 / 某剧 第二季",
+            "year": "2024",
+            "status": "全12集·4K",
+        },
+    )
+    assert mapping is not None and reason == ""
+    assert mapping.canonical_cn == "某剧"
+    assert mapping.season == 2 and mapping.year == 2024
+    assert (mapping.episode_start, mapping.episode_end) == (1, 12)
+    detail = {
+        "title": "某剧 第二季",
+        "ename": "某剧2 / 某剧 第二季",
+        "year": "2024",
+        "status": "全12集·4K",
+    }
+    result, reason = evaluate_father_magnet(
+        mapping,
+        _father_entry("某剧 第二季[全12集] 2160p"),
+        detail=detail,
+    )
+    assert result is not None and result["title"] == "某剧 (2024) S02E01-E12 2160p"
+    # 无法确定季号/多季歧义/合集/缺少范围都必须跳过
+    assert resolve_father_mapping(
+        "tv", "Z998", detail={"title": "某剧", "year": "2024", "status": "全12集"}
+    )[0] is None
+    assert resolve_father_mapping(
+        "tv", "Z997",
+        detail={"title": "某剧 第一季", "ename": "某剧 第二季", "year": "2024", "status": "全12集"},
+    )[0] is None
+    assert resolve_father_mapping(
+        "tv", "Z996", detail={"title": "某剧 合集 第二季", "year": "2024", "status": "全12集"}
+    )[0] is None
+    assert resolve_father_mapping(
+        "tv", "Z995", detail={"title": "某剧 第二季", "year": "2024", "status": "更新中"}
+    )[0] is None
+    movie_mapping, _ = resolve_father_mapping(
+        "mv",
+        "Z994",
+        detail={"title": "某独立电影", "ename": "Some Independent Movie", "year": "2024", "status": "4K"},
+    )
+    assert movie_mapping is not None and movie_mapping.target_type == "movie"
+    movie_result, reason = evaluate_father_magnet(
+        movie_mapping,
+        _father_entry("某独立电影 Some Independent Movie (2024) 2160p"),
+        detail={"title": "某独立电影", "ename": "Some Independent Movie", "year": "2024", "status": "4K"},
+    )
+    assert movie_result is not None
+    assert movie_result["title"] == "某独立电影 (2024) 2160p"
+
+
+class FakeFatherClient:
+    def __init__(self, *, search_result=None, detail_result=None, downlist_result=None, error=None, test_result=None):
+        self.host = "www.xn--74qz10cqsltibh40akss.com"
+        self.user_agent = "FatherUA"
+        self.search_result = list(search_result or [])
+        self.detail_result = detail_result
+        self.downlist_result = (
+            downlist_result if callable(downlist_result) else list(downlist_result or [])
+        )
+        self.error = error
+        self.test_result = test_result or {"ok": True, "message": "教父磁力站登录成功"}
+        self.search_calls = []
+        self.detail_calls = []
+        self.downlist_calls = []
+        self.test_calls = 0
+        self.closed = False
+
+    def search(self, keyword):
+        self.search_calls.append(keyword)
+        if self.error is not None:
+            raise self.error
+        return list(self.search_result)
+
+    def detail(self, dir_value, media_id):
+        self.detail_calls.append((dir_value, media_id))
+        if self.error is not None:
+            raise self.error
+        if callable(self.detail_result):
+            return self.detail_result(dir_value, media_id)
+        return self.detail_result
+
+    def downlist(self, dir_value, media_id):
+        self.downlist_calls.append((dir_value, media_id))
+        if self.error is not None:
+            raise self.error
+        if callable(self.downlist_result):
+            return self.downlist_result(dir_value, media_id)
+        return list(self.downlist_result)
+
+    def test_connection(self):
+        self.test_calls += 1
+        if self.error is not None:
+            raise self.error
+        return dict(self.test_result)
+
+    def close(self):
+        self.closed = True
+
+
+def test_jiaofu_config_form_init_log_and_test_connection(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    forms, defaults = plugin.get_form()
+    text = json.dumps(forms, ensure_ascii=False)
+    assert '"model": "jiaofu_enabled"' in text
+    assert '"model": "jiaofu_host"' in text
+    assert '"model": "jiaofu_username"' in text
+    assert '"model": "jiaofu_password"' in text
+    assert "教父磁力站" in text and "Cookie" in text
+    assert defaults["jiaofu_enabled"] is False
+    assert defaults["jiaofu_host"] == pthdtvcloud_mod.DEFAULT_JIAOFU_HOST
+    assert defaults["jiaofu_username"] == "" and defaults["jiaofu_password"] == ""
+
+    logs = []
+    monkeypatch.setattr(pthdtvcloud_mod.logger, "info", lambda message: logs.append(message))
+    plugin.init_plugin({
+        "enabled": True,
+        "base_url": "https://site.example.test",
+        "username": "tester",
+        "password": "secret-password",
+        "openlist_storage": "alist-1",
+        "cloud_temp_dir": "/cloud/temp",
+        "cloud_pending_dir": "/cloud/pending",
+        "offline_tool": "GuangYaPan",
+        "jiaofu_enabled": True,
+        "jiaofu_host": "https://Example.COM/path?x=1",
+        "jiaofu_username": "jiaofu-user",
+        "jiaofu_password": "jiaofu-secret-password",
+        "log_level": "standard",
+    })
+    assert plugin._jiaofu_enabled is True
+    assert plugin._jiaofu_host == "example.com"
+    assert plugin._jiaofu_username == "jiaofu-user"
+    assert plugin._jiaofu_password == "jiaofu-secret-password"
+    joined = "\n".join(logs)
+    assert "jiaofu-secret-password" not in joined
+    assert "教父磁力站" in joined
+    # 错误脱敏覆盖教父账号密码与 cookie 字段
+    plugin._jiaofu_client = SimpleNamespace(cookies={"app_auth": "jiaofu-cookie-secret"})
+    safe = plugin._safe_error(
+        "jiaofu-user jiaofu-secret-password jiaofu-cookie-secret "
+        "https://jiaofu.example/path cookie=jiaofu-cookie-secret app_auth=jiaofu-cookie-secret"
+    )
+    for secret in ("jiaofu-user", "jiaofu-secret-password", "jiaofu-cookie-secret", "https://"):
+        assert secret not in safe
+    plugin._jiaofu_client = None
+
+    # test_connection 仅在启用时校验教父配置与连接
+    plugin.init_plugin({
+        "enabled": True,
+        "openlist_storage": "alist-1",
+        "cloud_temp_dir": "/cloud/temp",
+        "cloud_pending_dir": "/cloud/pending",
+        "offline_tool": "GuangYaPan",
+        "jiaofu_enabled": False,
+    })
+    fake_disabled = FakeFatherClient()
+    plugin._jiaofu_client = fake_disabled
+    response_disabled = plugin.test_connection()
+    assert response_disabled.success is True
+    assert fake_disabled.test_calls == 0
+    assert "教父磁力站" not in response_disabled.message
+
+    plugin.init_plugin({
+        "enabled": True,
+        "openlist_storage": "alist-1",
+        "cloud_temp_dir": "/cloud/temp",
+        "cloud_pending_dir": "/cloud/pending",
+        "offline_tool": "GuangYaPan",
+        "jiaofu_enabled": True,
+        "jiaofu_username": "jiaofu-user",
+        "jiaofu_password": "",
+    })
+    response_missing = plugin.test_connection()
+    assert response_missing.success is False
+    assert "未配置账号或密码" in response_missing.message
+
+    plugin.init_plugin({
+        "enabled": True,
+        "openlist_storage": "alist-1",
+        "cloud_temp_dir": "/cloud/temp",
+        "cloud_pending_dir": "/cloud/pending",
+        "offline_tool": "GuangYaPan",
+        "jiaofu_enabled": True,
+        "jiaofu_host": "www.xn--74qz10cqsltibh40akss.com",
+        "jiaofu_username": "jiaofu-user",
+        "jiaofu_password": "jiaofu-secret-password",
+    })
+    fake_ok = FakeFatherClient(test_result={"ok": True, "message": "教父磁力站登录成功"})
+    plugin._jiaofu_client = fake_ok
+    response_ok = plugin.test_connection()
+    assert response_ok.success is True
+    assert "教父磁力站可用" in response_ok.message
+    assert fake_ok.test_calls == 1
+    assert "jiaofu-secret-password" not in response_ok.message
+
+    fake_fail = FakeFatherClient(test_result={
+        "ok": False,
+        "message": "登录失败 password=jiaofu-secret-password http://user:pass@secret-host/x",
+    })
+    plugin._jiaofu_client = fake_fail
+    response_fail = plugin.test_connection()
+    assert response_fail.success is False
+    assert "教父磁力站连接失败" in response_fail.message
+    assert "jiaofu-secret-password" not in response_fail.message
+    assert "secret-host" not in response_fail.message
+
+
+def test_jiaofu_search_merges_normalized_results_and_isolates_failures(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin._client = FakeBtClient()
+    plugin._logged_in = True
+    plugin._jiaofu_enabled = True
+    plugin._jiaofu_host = "www.xn--74qz10cqsltibh40akss.com"
+    plugin._jiaofu_username = "jiaofu-user"
+    plugin._jiaofu_password = "jiaofu-secret-password"
+    g_evk = lookup_father_mapping("ac", "GEvK")
+    valid_hash = "a" * 40
+    invalid_hash = "b" * 40
+    collection_hash = "c" * 40
+    plugin._mark_invalid_hash(invalid_hash, "失效磁力")
+    fake_father = FakeFatherClient(
+        search_result=[
+            {"dir": "ac", "id": "GEvK", "title": "斗破苍穹 年番1", "ename": "Fights Break Sphere", "year": "2022"},
+            {"dir": "ac", "id": "kVWD", "title": "遮天 年番2", "ename": "遮天 第二季", "year": "2024"},
+        ],
+        detail_result=lambda dir_value, media_id: (
+            _father_detail(g_evk) if (dir_value, media_id) == ("ac", "GEvK") else None
+        ),
+        downlist_result=lambda dir_value, media_id: [
+            _father_entry(
+                "斗破苍穹 年番1[全52集]...Fights.Break.Sphere.S05.2022.1080p...",
+                info_hash=valid_hash,
+                quality_labels=["4K", "中字"],
+            ),
+            _father_entry(
+                "斗破苍穹 特别篇2[全3集]...S02.Complete...",
+                info_hash=collection_hash,
+                quality_labels=["4K"],
+            ),
+            _father_entry(
+                "斗破苍穹 年番1[全52集]...S05.2022.1080p...",
+                info_hash=invalid_hash,
+            ),
+        ],
+    )
+    plugin._jiaofu_client = fake_father
+    results = plugin.search_torrents(site={}, keyword="斗破苍穹", mtype=MediaType.TV, page=0)
+    assert len(results) == 2
+    father_results = [item for item in results if item.site_name == FATHER_SITE_NAME]
+    assert len(father_results) == 1
+    item = father_results[0]
+    assert item.title == "斗破苍穹 Fights Break Sphere (2017) S05E01-E52 1080p"
+    assert "站点标题：斗破苍穹 年番1" in item.description
+    assert "原始磁力：" in item.description
+    assert item.site_cookie == FATHER_COOKIE_MARKER
+    assert item.enclosure.startswith("magnet:?") and valid_hash in item.enclosure
+    assert item.category == MediaType.TV.value
+    assert FATHER_LABEL in item.labels and pthdtvcloud_mod.OWN_LABEL in item.labels
+    assert "4K" in item.labels and "中字" in item.labels
+    assert any(label.startswith("PTHDTV_BITRATE_") for label in item.labels)
+    assert item.info_hash == valid_hash
+    assert valid_hash in plugin._owned_hashes
+    assert ("ac", "kVWD") not in fake_father.detail_calls  # needs_review 直接跳过
+    assert fake_father.search_calls == ["斗破苍穹"]
+    # 非首次页不重复查询教父站
+    plugin.search_torrents(site={}, keyword="斗破苍穹", mtype=MediaType.TV, page=1)
+    assert fake_father.search_calls == ["斗破苍穹"]
+
+    # 教父失败只记脱敏警告，不影响高清剧集网结果
+    plugin2 = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin2._client = FakeBtClient()
+    plugin2._logged_in = True
+    plugin2._jiaofu_enabled = True
+    plugin2._jiaofu_host = "www.xn--74qz10cqsltibh40akss.com"
+    plugin2._jiaofu_username = "jiaofu-user"
+    plugin2._jiaofu_password = "jiaofu-secret-password"
+    warning_logs = []
+    monkeypatch.setattr(pthdtvcloud_mod.logger, "warning", lambda message: warning_logs.append(message))
+    plugin2._jiaofu_client = FakeFatherClient(
+        error=pthdtvcloud_mod.FatherSiteError(
+            "密码 jiaofu-secret-password https://jiaofu.example/?token=secret-token"
+        )
+    )
+    results2 = plugin2.search_torrents(site={}, keyword="庆余年", mtype=MediaType.TV, page=0)
+    assert len(results2) == 1 and results2[0].site_name == pthdtvcloud_mod.SITE_NAME
+    joined_warnings = "\n".join(warning_logs)
+    assert "教父磁力站" in joined_warnings
+    for secret in ("jiaofu-secret-password", "secret-token", "https://"):
+        assert secret not in joined_warnings
+
+
+def test_father_magnet_download_parses_hash_dn_and_cloud_fallback(monkeypatch, tmp_path):
+    info_hash = "0123456789abcdef0123456789abcdef01234567"
+    base32_hash = base64.b32encode(bytes.fromhex(info_hash)).decode("ascii")
+    dn_title = "Show.1080p.WEB-DL.mkv"
+    magnet = (
+        f"magnet:?xt=urn:btih:{base32_hash}&dn={quote(dn_title)}"
+        "&tr=udp%3A%2F%2Ftracker.example%3A80%2Fannounce"
+    )
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    meta = plugin._parse_content_meta(magnet)
+    assert meta is not None and meta.info_hash == info_hash and meta.name == dn_title
+    assert plugin._content_info_hash(magnet) == info_hash
+    assert plugin._content_files(magnet) == [dn_title]
+    canonical = plugin._magnet_from_content(magnet, meta)
+    assert f"btih:{info_hash}" in canonical
+    assert quote(dn_title) in canonical
+    assert "tracker.example" in unquote(canonical)
+    assert plugin._is_own_download(FATHER_COOKIE_MARKER, magnet) is True
+
+    # 云收藏：返回真实 btih 而不是 sha1(magnet)
+    client = FakeOpenListClient()
+    client.task_responses = [{"state": 2, "status": "[GuangYaPan]: completed"}]
+    plugin = _make_plugin(monkeypatch, fake_client=client)
+    result = plugin.download(
+        content=magnet,
+        download_dir=Path("/downloads"),
+        cookie=FATHER_COOKIE_MARKER,
+    )
+    assert result and result[1] == info_hash
+    assert result[1] != hashlib.sha1(magnet.encode("utf-8")).hexdigest()
+    assert client.add_calls and client.add_calls[0]["urls"][0].startswith("magnet:?")
+    assert f"btih:{info_hash}" in client.add_calls[0]["urls"][0]
+
+    # qB 回退：magnet 无本地种子文件、episodes 为空时不误拒绝，保留广告过滤规则
+    module = FakeDownloaderModule(result=("qb", info_hash, "Original", "ok"))
+    helper = FakeDownloaderHelper(services={"qb": SimpleNamespace(module=module)})
+    monkeypatch.setattr(pthdtvcloud_mod, "DownloaderHelper", lambda: helper)
+    fallback_client = FakeOpenListClient()
+    fallback_client.add_error = OpenListError("cloud failed")
+    fallback_plugin = _make_plugin(
+        monkeypatch,
+        {
+            "fallback_downloader": "qb",
+            "qb_download_dir": str(tmp_path / "qb-magnet"),
+            "cloud_pending_dir": "/cloud/pending",
+        },
+        fake_client=fallback_client,
+    )
+    result_fb = fallback_plugin.download(
+        content=magnet,
+        download_dir=Path("/downloads"),
+        cookie=FATHER_COOKIE_MARKER,
+        episodes=None,
+        category="电视剧",
+        label="test",
+        downloader="other",
+        custom_words="foo => bar",
+    )
+    assert result_fb and result_fb[1] == info_hash
+    assert len(module.calls) == 1
+    call = module.calls[0]
+    assert call["content"] == magnet
+    assert call["episodes"] is None
+    assert "高清剧集网 => S99E99" in call["custom_words"]
+    assert "更多电视剧集 => S99E99" in call["custom_words"]
+    assert fallback_plugin._load_fallback_tasks()[0]["hash"] == info_hash
+
+    # invalid_hashes 冷却命中：下载入口快速失败且不请求云收藏/回退
+    reject_plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    reject_plugin._mark_invalid_hash(info_hash, "失效原因 password=secret-password http://x")
+    rejected = reject_plugin.download(
+        content=magnet,
+        download_dir=Path("/downloads"),
+        cookie=FATHER_COOKIE_MARKER,
+    )
+    assert rejected and len(rejected) == 4 and rejected[1] is None
+    assert "冷却" in rejected[3]
+    assert "secret-password" not in rejected[3]
+    assert reject_plugin._fake_openlist.add_calls == []
+
+
+def test_jiaofu_search_skips_invalid_hashes(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin._client = FakeBtClient()
+    plugin._logged_in = True
+    plugin._jiaofu_enabled = True
+    plugin._jiaofu_username = "u"
+    plugin._jiaofu_password = "p"
+    plugin._jiaofu_host = "www.xn--74qz10cqsltibh40akss.com"
+    g_evk = lookup_father_mapping("ac", "GEvK")
+    dead_hash = "d" * 40
+    plugin._mark_invalid_hash(dead_hash, "dead magnet")
+    plugin._jiaofu_client = FakeFatherClient(
+        search_result=[{"dir": "ac", "id": "GEvK", "title": "斗破苍穹 年番1"}],
+        detail_result=_father_detail(g_evk),
+        downlist_result=[
+            _father_entry(
+                "斗破苍穹 年番1[全52集]...S05.2022.1080p...",
+                info_hash=dead_hash,
+            )
+        ],
+    )
+    results = plugin.search_torrents(site={}, keyword="斗破苍穹", mtype=MediaType.TV, page=0)
+    assert len(results) == 1 and results[0].site_name == pthdtvcloud_mod.SITE_NAME
+    assert dead_hash not in [getattr(item, "info_hash", "") for item in results]
+
+
+def test_father_extra_title_not_duplicated():
+    tv_result, tv_reason, _ = _evaluate_father(
+        ("ac", "DJwP"),
+        "三体[全15集]...S01.2022... 1080p",
+    )
+    assert tv_result is not None, tv_reason
+    assert tv_result["title"] == "三体 (2022) S01E01-E15 动画版 1080p"
+    assert tv_result["title"].count("动画版") == 1
+
+    movie_result, movie_reason, _ = _evaluate_father(
+        ("mv", "EARM"),
+        "流浪地球2：再次冒险 (2024) 2160p",
+    )
+    assert movie_result is not None, movie_reason
+    assert movie_result["title"] == "流浪地球2：再次冒险 (2024) 纪录片 2160p"
+    assert movie_result["title"].count("纪录片") == 1
+
+
+def test_jiaofu_search_prefilter_skips_unrelated_without_detail_and_keeps_explicit(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin._jiaofu_enabled = True
+    plugin._jiaofu_host = "www.xn--74qz10cqsltibh40akss.com"
+    plugin._jiaofu_username = "u"
+    plugin._jiaofu_password = "p"
+    g_evk = lookup_father_mapping("ac", "GEvK")
+    fake_father = FakeFatherClient(
+        search_result=[
+            {"dir": "ac", "id": "UNREL1", "title": "发现女巫", "name": "发现女巫",
+             "ename": "A Discovery of Witches", "info": "全8集"},
+            {"dir": "tv", "id": "UNREL2", "title": "体育老师笑传", "name": "体育老师笑传",
+             "ename": "PE Teacher", "info": "全40集"},
+            {"dir": "ac", "id": "GEvK", "title": "斗破苍穹 年番1", "name": "斗破苍穹 年番1",
+             "ename": "Fights Break Sphere", "info": "全52集"},
+        ],
+        detail_result=_father_detail(g_evk),
+        downlist_result=[
+            _father_entry(
+                "斗破苍穹 年番1[全52集]...Fights.Break.Sphere.S05.2022.1080p...",
+                info_hash="e" * 40,
+            )
+        ],
+    )
+    plugin._jiaofu_client = fake_father
+    results = plugin._search_jiaofu("三体", MediaType.TV, 0)
+    assert len(results) == 1
+    assert results[0].title == "斗破苍穹 Fights Break Sphere (2017) S05E01-E52 1080p"
+    # 无关 media 不触发 detail/downlist；显式映射不因关键词不匹配被预筛掉
+    assert fake_father.detail_calls == [("ac", "GEvK")]
+    assert fake_father.downlist_calls == [("ac", "GEvK")]
+
+
+def test_jiaofu_search_prefilter_keeps_related_unmapped_fallback(monkeypatch):
+    plugin = _make_plugin(monkeypatch, fake_client=FakeOpenListClient())
+    plugin._jiaofu_enabled = True
+    plugin._jiaofu_host = "www.xn--74qz10cqsltibh40akss.com"
+    plugin._jiaofu_username = "u"
+    plugin._jiaofu_password = "p"
+    fake_father = FakeFatherClient(
+        search_result=[{
+            "dir": "tv",
+            "id": "MY3",
+            "title": "我的三体 第二季",
+            "name": "我的三体 第二季",
+            "ename": "我的三体 第二季",
+            "info": "全12集",
+        }],
+        detail_result={
+            "title": "我的三体 第二季",
+            "ename": "我的三体 第二季",
+            "year": "2024",
+            "status": "全12集·4K",
+        },
+        downlist_result=[
+            _father_entry("我的三体 第二季[全12集] 1080p", info_hash="f" * 40)
+        ],
+    )
+    plugin._jiaofu_client = fake_father
+    # 关键词归一化后 “三 体” -> “三体”，包含关键词的 “我的三体” 保留并走保守回退
+    results = plugin._search_jiaofu("三 体", MediaType.TV, 0)
+    assert len(results) == 1
+    assert results[0].title == "我的三体 (2024) S02E01-E12 1080p"
+    assert fake_father.detail_calls == [("tv", "MY3")]
+    assert fake_father.downlist_calls == [("tv", "MY3")]

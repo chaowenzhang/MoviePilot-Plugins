@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import inspect
@@ -24,7 +25,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from app import schemas
 from fastapi import Body
@@ -38,6 +39,23 @@ from app.sdk.services import DownloaderHelper, StorageHelper
 
 from .bt_site import DEFAULT_BASE, USER_AGENT, BtSiteClient, BtSiteError
 from .bt_torrent import BencodeError, TorrentMeta, parse_torrent_bytes
+from .father_matcher import (
+    FATHER_COOKIE_MARKER,
+    FATHER_LABEL,
+    FATHER_SITE_NAME,
+    evaluate_father_magnet,
+    matches_requested_media_type,
+    normalize_search_text,
+    resolve_father_mapping,
+)
+from .father_mapping import lookup_father_mapping
+from .father_site import (
+    DEFAULT_HOST as DEFAULT_JIAOFU_HOST,
+    USER_AGENT as FATHER_USER_AGENT,
+    FatherSiteClient,
+    FatherSiteError,
+    normalize_host as normalize_jiaofu_host,
+)
 from .openlist import OpenListClient, OpenListError, normalize_api_root, redact_text
 from .smartstrm import SmartStrmClient, SmartStrmError
 
@@ -62,12 +80,17 @@ DEFAULT_CLOUD_TIMEOUT = 60.0
 DEFAULT_CLOUD_POLL = 5.0
 FALLBACK_POLL_SECONDS = 30
 FALLBACK_TASK_TIMEOUT_SECONDS = 24 * 3600
+FALLBACK_NO_PROGRESS_SECONDS = 3 * 3600
+FALLBACK_SLOW_SPEED_BYTES_PER_SEC = 50 * 1024
+FALLBACK_SLOW_DURATION_SECONDS = 12 * 3600
+FALLBACK_INVALID_COOLDOWN_SECONDS = 7 * 86400
 FALLBACK_MAX_UPLOAD_ATTEMPTS = 3
 FALLBACK_COMPLETE_CHECK_LIMIT = 3
 FALLBACK_STALL_CHECK_LIMIT = 3
 FALLBACK_TASK_RETENTION_SECONDS = 7 * 86400
 FALLBACK_MAX_TASKS = 100
 FALLBACK_MAX_RECENT = 20
+FALLBACK_INVALID_MAX_ENTRIES = 500
 SMARTSTRM_DEFAULT_DEBOUNCE = 60
 SMARTSTRM_MAX_DELAY = 3600
 SMARTSTRM_MAX_DEBOUNCE = 3600
@@ -194,6 +217,154 @@ def _episode_key_from_name(name: Any) -> str:
     """从文件名中提取 SxxEyy 集标识，用于重复文件清理。"""
     match = EPISODE_KEY_RE.search(str(name or ""))
     return match.group(0).upper() if match else ""
+
+
+# 识别以“中文名+两位数字季号”开头的标题，例如 乡村爱情15[高码版]...
+_SEARCH_TITLE_PREFIX_RE = re.compile(
+    r"^(?P<base>[\u3400-\u9fff][\u3400-\u9fff\u3007·《》「」『』：:\s]{0,19}?)"
+    r"(?P<season>[1-9]\d)(?=$|[\[\]【】()（）\s._\-])"
+)
+_SEARCH_TITLE_S_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])S(\d{1,2})(?=(?:E\d{1,4})?(?![A-Za-z0-9]))"
+)
+_SEARCH_TITLE_SEASON_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])Season[ ._\-]*(\d{1,3})(?![0-9])"
+)
+_SEARCH_TITLE_CN_SEASON_RE = re.compile(r"第\s*(\d{1,3})\s*季")
+
+
+def _normalize_search_title(title: Any) -> str:
+    """规范化“中文名+两位数字季号”的搜索标题，修正冲突或缺失的显式季号。"""
+    text = str(title or "").strip()
+    if not text:
+        return text
+    match = _SEARCH_TITLE_PREFIX_RE.match(text)
+    if not match:
+        return text
+    base = match.group("base").strip()
+    season = int(match.group("season"))
+    if not base:
+        return text
+    rest = text[match.end():].lstrip()
+    explicit: List[int] = []
+    for pattern in (_SEARCH_TITLE_S_RE, _SEARCH_TITLE_SEASON_RE, _SEARCH_TITLE_CN_SEASON_RE):
+        for found in pattern.finditer(rest):
+            try:
+                explicit.append(int(found.group(1)))
+            except (TypeError, ValueError):
+                continue
+    if explicit and all(value == season for value in explicit):
+        return text
+
+    def fix_short_season(found: re.Match) -> str:
+        value = int(found.group(1))
+        return found.group(0) if value == season else f"S{season:02d}"
+
+    def fix_english_season(found: re.Match) -> str:
+        value = int(found.group(1))
+        return found.group(0) if value == season else f"Season {season}"
+
+    def fix_cn_season(found: re.Match) -> str:
+        value = int(found.group(1))
+        return found.group(0) if value == season else f"第{season}季"
+
+    rest = _SEARCH_TITLE_S_RE.sub(fix_short_season, rest)
+    rest = _SEARCH_TITLE_SEASON_RE.sub(fix_english_season, rest)
+    rest = _SEARCH_TITLE_CN_SEASON_RE.sub(fix_cn_season, rest)
+    return f"{base} 第{season}季{rest}"
+
+
+# MediaInfo 码率解析：优先视频轨 Bit rate，Overall bit rate 仅作兜底。
+_MEDIAINFO_BITRATE_RE = re.compile(
+    r"(?i)(?P<overall>overall\s+)?bit\s+rate\s*:\s*"
+    r"(?P<number>[0-9](?:[0-9\s\u00a0.,]*[0-9])?)\s*"
+    r"(?P<unit>gib/s|gb/s|gbit/s|mib/s|mb/s|mbit/s|kib/s|kb/s|kbit/s|bps|b/s)"
+)
+_MEDIAINFO_SECTION_RE = re.compile(r"(?i)(?:^|\s)(General|Video|Audio|Text|Menu)(?=\s|$)")
+_MEDIAINFO_UNIT_BPS = {
+    "b/s": 1.0,
+    "bps": 1.0,
+    "kb/s": 1000.0,
+    "kbit/s": 1000.0,
+    "kib/s": 1024.0,
+    "mb/s": 1000 ** 2,
+    "mbit/s": 1000 ** 2,
+    "mib/s": 1024 ** 2,
+    "gb/s": 1000 ** 3,
+    "gbit/s": 1000 ** 3,
+    "gib/s": 1024 ** 3,
+}
+
+
+def _parse_bitrate_number(raw: Any) -> float:
+    text = re.sub(r"[\s\u00a0]", "", str(raw or ""))
+    if "," in text and "." not in text and re.search(r",\d{1,2}$", text):
+        text = text.replace(",", ".")
+    else:
+        text = text.replace(",", "")
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_mediainfo_bitrate(text: Any) -> Dict[str, Optional[int]]:
+    """从帖子正文 MediaInfo 解析视频/总码率（bps），视频 Bit rate 优先于 Overall。"""
+    content = str(text or "")
+    sections = [(found.end(), found.group(1).lower()) for found in _MEDIAINFO_SECTION_RE.finditer(content)]
+    video_bps: Optional[int] = None
+    overall_bps: Optional[int] = None
+    generic_bps: Optional[int] = None
+    for found in _MEDIAINFO_BITRATE_RE.finditer(content):
+        number = _parse_bitrate_number(found.group("number"))
+        multiplier = _MEDIAINFO_UNIT_BPS.get(found.group("unit").lower(), 0.0)
+        if number <= 0 or multiplier <= 0:
+            continue
+        value = int(round(number * multiplier))
+        is_overall = bool(found.group("overall"))
+        if is_overall:
+            if overall_bps is None:
+                overall_bps = value
+            continue
+        section = ""
+        for position, name in sections:
+            if position <= found.start():
+                section = name
+            else:
+                break
+        if section == "video":
+            if video_bps is None:
+                video_bps = value
+        elif section in ("audio", "text", "menu"):
+            continue
+        elif generic_bps is None:
+            generic_bps = value
+    preferred = video_bps if video_bps is not None else generic_bps
+    return {
+        "video_bitrate_bps": preferred,
+        "overall_bitrate_bps": overall_bps,
+        "bitrate_bps": preferred if preferred is not None else overall_bps,
+    }
+
+
+def _bitrate_label_from_bps(bitrate_bps: Any) -> str:
+    """按真实视频码率（kbps）生成 PTHDTV_BITRATE_ 档位标签。"""
+    try:
+        value = float(bitrate_bps or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if value <= 0:
+        return ""
+    kbps = value / 1000.0
+    for tier, threshold in BITRATE_TIER_THRESHOLDS:
+        if kbps >= threshold:
+            return f"{BITRATE_LABEL_PREFIX}{tier}"
+    return f"{BITRATE_LABEL_PREFIX}0"
+
+
+def _mediainfo_bitrate_label(text: Any) -> str:
+    """从 MediaInfo 正文直接生成码率档位标签；无法解析时返回空字符串。"""
+    return _bitrate_label_from_bps(parse_mediainfo_bitrate(text).get("bitrate_bps"))
 
 
 def _strm_cloud_target(path: Path) -> Tuple[str, str]:
@@ -330,17 +501,58 @@ def _parse_smartstrm_path_map(raw: Any) -> Tuple[List[Tuple[str, List[str]]], st
     return entries, ""
 
 
+def _parse_magnet_uri(content: Any) -> Optional[Tuple[str, str, List[str]]]:
+    """解析 magnet 字符串，返回 (40位hex info_hash, dn 标题, trackers)。"""
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    if not text.lower().startswith("magnet:?"):
+        return None
+    try:
+        query = parse_qs(urlparse(text).query, keep_blank_values=True)
+    except Exception:
+        return None
+    info_hash = ""
+    for xt in query.get("xt") or []:
+        token = str(xt or "").strip()
+        match = re.match(r"(?i)^urn:btih:(.+)$", token)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+            info_hash = value.lower()
+            break
+        if re.fullmatch(r"[A-Za-z2-7]{32}", value):
+            try:
+                padded = value.upper()
+                padded += "=" * (-len(padded) % 8)
+                raw = base64.b32decode(padded)
+                if len(raw) == 20:
+                    info_hash = raw.hex()
+                    break
+            except Exception:
+                continue
+    dn = str((query.get("dn") or [""])[0] or "").strip()
+    trackers: List[str] = []
+    for tracker in query.get("tr") or []:
+        text_tracker = str(tracker or "").strip()
+        if text_tracker and text_tracker not in trackers:
+            trackers.append(text_tracker)
+    return info_hash, dn, trackers
+
+
 class PthdtvCloud(_PluginBase):
     """高清剧集网云盘版插件：站内搜索 + OpenList 离线下载 + 可选本地回退。"""
 
     plugin_name = OWN_LABEL
     plugin_desc = (
-        "高清剧集网搜索来源，优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，"
-        "完成后移动到待整理目录；失败或超时可回退 qB 下载到专用目录，完成后自动上传待整理目录并清理 qB 任务；"
-        "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站资源，不接管 PT 资源。"
+        "高清剧集网搜索来源，可选接入教父磁力站（按显式 media 映射保守合并搜索结果）；"
+        "优先通过 OpenList 离线下载（默认 GuangYaPan）到云盘，完成后移动到待整理目录；"
+        "失败或超时可回退 qB 下载到专用目录，完成后自动上传待整理目录并清理 qB 任务；"
+        "整理完成后可联动 SmartStrm 执行任务生成 STRM；仅处理本站及已接入教父资源，不接管 PT 资源。"
     )
     plugin_icon = "Pthdtv.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.6.0"
     plugin_author = "chaowenzhang"
     author_url = "https://github.com/chaowenzhang"
     plugin_config_prefix = "pthdtvcloud_"
@@ -381,8 +593,14 @@ class PthdtvCloud(_PluginBase):
         self._smartstrm_delay_seconds = 0
         self._smartstrm_debounce_seconds = SMARTSTRM_DEFAULT_DEBOUNCE
         self._cleanup_duplicates = True
+        self._jiaofu_enabled = False
+        self._jiaofu_host = DEFAULT_JIAOFU_HOST
+        self._jiaofu_username = ""
+        self._jiaofu_password = ""
 
         self._client: Optional[BtSiteClient] = None
+        self._jiaofu_client: Optional[FatherSiteClient] = None
+        self._jiaofu_client_lock = threading.RLock()
         self._client_lock = threading.RLock()
         self._logged_in = False
         self._search_lock = threading.RLock()
@@ -396,6 +614,7 @@ class PthdtvCloud(_PluginBase):
         self._url_cache_lock = threading.RLock()
         self._signed_urls_by_hash: Dict[str, Tuple[float, str]] = {}
         self._signed_urls_by_tid: Dict[str, Tuple[float, str]] = {}
+        self._hash_by_tid: Dict[str, str] = {}
         self._task_dir_lock = threading.RLock()
         self._active_task_dirs: set[str] = set()
         self._cleanup_lock = threading.RLock()
@@ -445,6 +664,10 @@ class PthdtvCloud(_PluginBase):
         )
         self._fallback_downloader = str(config.get("fallback_downloader") or "").strip()
         self._qb_download_dir = _clean_config_path(config.get("qb_download_dir"))
+        self._jiaofu_enabled = bool(config.get("jiaofu_enabled"))
+        self._jiaofu_host = normalize_jiaofu_host(config.get("jiaofu_host")) or DEFAULT_JIAOFU_HOST
+        self._jiaofu_username = str(config.get("jiaofu_username") or "").strip()
+        self._jiaofu_password = str(config.get("jiaofu_password") or "").strip()
         self._cleanup_duplicates = bool(config.get("cleanup_duplicates", True))
         self._smartstrm_enabled = bool(config.get("smartstrm_enabled"))
         self._smartstrm_webhook_url = str(config.get("smartstrm_webhook_url") or "").strip()
@@ -467,11 +690,13 @@ class PthdtvCloud(_PluginBase):
         self._stats_lock = getattr(self, "_stats_lock", threading.RLock())
         self._stats = self._load_stats()
         self._reset_client()
+        self._reset_jiaofu_client()
         with self._cache_lock:
             self._search_cache.clear()
         with self._url_cache_lock:
             self._signed_urls_by_hash.clear()
             self._signed_urls_by_tid.clear()
+        self._hash_by_tid = {}
         self._last_error = ""
         self._last_search_at = ""
         self._last_search_count = 0
@@ -487,6 +712,7 @@ class PthdtvCloud(_PluginBase):
                 f"离线工具 {self._offline_tool}，删除策略 {self._delete_policy}，"
                 f"回退下载器{'已配置' if self._fallback_downloader else '未配置'}，"
                 f"qB 下载目录 {self._qb_download_dir or '未配置'}，"
+                f"教父磁力站{'已启用（账号已配置）' if self._jiaofu_enabled and self._jiaofu_username and self._jiaofu_password else ('已启用（账号未配置）' if self._jiaofu_enabled else '未启用')}，"
                 f"SmartStrm 联动{'已启用' if self._smartstrm_enabled else '未启用'}，"
                 f"洗版重复清理{'已开启' if self._cleanup_duplicates else '已关闭'}，"
                 f"日志等级 {self._log_level}",
@@ -494,6 +720,55 @@ class PthdtvCloud(_PluginBase):
             )
         else:
             self._log_info("高清剧集网（云盘版）插件未启用", level="standard")
+
+    def _validate_jiaofu_config(self) -> str:
+        """校验教父磁力站配置；未启用时返回空字符串。"""
+        if not getattr(self, "_jiaofu_enabled", False):
+            return ""
+        host = normalize_jiaofu_host(getattr(self, "_jiaofu_host", "")) or DEFAULT_JIAOFU_HOST
+        if not host:
+            return "已启用教父磁力站但站点域名无效"
+        if not str(getattr(self, "_jiaofu_username", "") or "").strip() or not str(getattr(self, "_jiaofu_password", "") or "").strip():
+            return "已启用教父磁力站但未配置账号或密码"
+        return ""
+
+    def _create_jiaofu_client(self) -> FatherSiteClient:
+        """用当前配置创建教父磁力站纯 Python 客户端，Cookie 存插件数据。"""
+        return FatherSiteClient(
+            host=normalize_jiaofu_host(getattr(self, "_jiaofu_host", "")) or DEFAULT_JIAOFU_HOST,
+            username=str(getattr(self, "_jiaofu_username", "") or "").strip(),
+            password=str(getattr(self, "_jiaofu_password", "") or "").strip(),
+            data_store=self,
+            data_key="jiaofu_cookies",
+        )
+
+    def _get_jiaofu_client(self) -> FatherSiteClient:
+        """按需创建并复用教父客户端（保留内存会话，Cookie 持久化在插件数据）。"""
+        lock = getattr(self, "_jiaofu_client_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._jiaofu_client_lock = lock
+        with lock:
+            client = getattr(self, "_jiaofu_client", None)
+            if client is None:
+                client = self._create_jiaofu_client()
+                self._jiaofu_client = client
+            return client
+
+    def _reset_jiaofu_client(self) -> None:
+        """关闭并丢弃教父客户端；重新登录由下次请求按需触发。"""
+        lock = getattr(self, "_jiaofu_client_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._jiaofu_client_lock = lock
+        with lock:
+            client = getattr(self, "_jiaofu_client", None)
+            self._jiaofu_client = None
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -729,6 +1004,19 @@ class PthdtvCloud(_PluginBase):
                 col(4, field("VTextField", "password", "站点密码", type="password")),
             ),
             row(
+                col(3, field("VSwitch", "jiaofu_enabled", "启用教父磁力站", **{
+                    "hint": "启用并填写完整账号后，首次搜索同时查询教父磁力站并合并结果；教父失败不影响高清剧集网；Cookie 仅存插件数据，不输出日志。",
+                    "persistent-hint": True,
+                })),
+                col(3, field("VTextField", "jiaofu_host", "教父站点域名", placeholder=DEFAULT_JIAOFU_HOST)),
+                col(3, field("VTextField", "jiaofu_username", "教父用户名")),
+                col(3, field("VTextField", "jiaofu_password", "教父密码", **{
+                    "type": "password",
+                    "hint": "密码只保存在插件配置，日志与错误信息不输出。",
+                    "persistent-hint": True,
+                })),
+            ),
+            row(
                 col(6, field("VSelect", "openlist_storage", "OpenList 存储实例", items=storage_items, **{
                     "hint": "只列出 MoviePilot 已配置的 type=alist 存储实例；凭据运行时实时读取。",
                     "persistent-hint": True,
@@ -880,6 +1168,10 @@ class PthdtvCloud(_PluginBase):
             "cloud_poll_seconds": 5,
             "fallback_downloader": "",
             "qb_download_dir": "",
+            "jiaofu_enabled": False,
+            "jiaofu_host": DEFAULT_JIAOFU_HOST,
+            "jiaofu_username": "",
+            "jiaofu_password": "",
             "cleanup_duplicates": True,
             "smartstrm_enabled": False,
             "smartstrm_webhook_url": "",
@@ -1379,6 +1671,7 @@ class PthdtvCloud(_PluginBase):
     def stop_service(self) -> None:
         """释放 HTTP 会话与缓存。"""
         self._reset_client()
+        self._reset_jiaofu_client()
         with self._cache_lock:
             self._search_cache.clear()
         with self._url_cache_lock:
@@ -1421,12 +1714,12 @@ class PthdtvCloud(_PluginBase):
         with self._cache_lock:
             cached = self._search_cache.get(cache_key)
             if cached and now - cached[0] < self._cache_ttl:
-                return list(cached[1])
+                return self._filter_invalid_search_results(list(cached[1]))
         with self._search_lock:
             with self._cache_lock:
                 cached = self._search_cache.get(cache_key)
                 if cached and time.monotonic() - cached[0] < self._cache_ttl:
-                    return list(cached[1])
+                    return self._filter_invalid_search_results(list(cached[1]))
             self._log_info(f"高清剧集网（云盘版）开始搜索：关键词={kw}，类型={_media_type_value(mtype) or '未知'}，页码={page_num}", level="standard")
             try:
                 results = self._do_search(kw, mtype, page_num)
@@ -1470,11 +1763,17 @@ class PthdtvCloud(_PluginBase):
         if not self._enabled or not self._is_own_download(cookie, content):
             return None
         meta = self._parse_content_meta(content)
+        content_hash = (meta.info_hash if meta else "") or self._content_info_hash(content)
         title = (
             (meta.name if meta else "")
-            or self._content_info_hash(content)[:12]
+            or content_hash[:12]
             or "高清剧集网资源"
         )
+        if content_hash and self._is_invalid_hash(content_hash):
+            reason = self._invalid_hash_reason(content_hash)
+            detail = f"该资源磁力已失效（冷却中）：{reason}"
+            logger.warning(f"【{self.plugin_name}】拒绝下载冷却期失效磁力：{title}，{reason}")
+            return (None, None, None, detail + "；已阻止下载")
         self._record_cloud_attempt()
         cloud_result: Dict[str, Any]
         try:
@@ -1680,6 +1979,165 @@ class PthdtvCloud(_PluginBase):
                 return task
         return None
 
+    @staticmethod
+    def _normalize_hash_value(value: Any) -> str:
+        """规范化 info_hash/qB hash 为小写字符串。"""
+        return str(value or "").strip().lower()
+
+    def _load_invalid_hashes(self) -> Dict[str, Dict[str, Any]]:
+        """读取仍在冷却期内的失效 hash 记录（自动丢弃过期项）。"""
+        with _FALLBACK_STORE_LOCK:
+            try:
+                saved = self.get_data("invalid_hashes")
+            except Exception:
+                saved = None
+        now = time.time()
+        records: Dict[str, Dict[str, Any]] = {}
+        if isinstance(saved, dict):
+            items = saved.items()
+        elif isinstance(saved, list):
+            items = [
+                (str(item.get("hash") or ""), item)
+                for item in saved if isinstance(item, dict)
+            ]
+        else:
+            items = []
+        for raw_hash, value in items:
+            hash_value = self._normalize_hash_value(raw_hash)
+            if not hash_value:
+                continue
+            if isinstance(value, dict):
+                try:
+                    expires_at = float(value.get("expires_at") or 0)
+                except (TypeError, ValueError):
+                    expires_at = 0.0
+                if expires_at <= now:
+                    continue
+                record = dict(value)
+                record["expires_at"] = expires_at
+                tids = record.get("tids")
+                record["tids"] = [str(item) for item in (tids if isinstance(tids, list) else []) if str(item)]
+                records[hash_value] = record
+            else:
+                try:
+                    expires_at = float(value or 0)
+                except (TypeError, ValueError):
+                    expires_at = 0.0
+                if expires_at > now:
+                    records[hash_value] = {"expires_at": expires_at, "tids": []}
+        return records
+
+    def _save_invalid_hashes(self, records: Dict[str, Dict[str, Any]]) -> None:
+        """持久化失效 hash 冷却记录，并限制保留数量。"""
+        now = time.time()
+        clean: Dict[str, Dict[str, Any]] = {}
+        for raw_hash, value in (records or {}).items():
+            hash_value = self._normalize_hash_value(raw_hash)
+            if not hash_value or not isinstance(value, dict):
+                continue
+            try:
+                expires_at = float(value.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if expires_at <= now:
+                continue
+            item = dict(value)
+            item["expires_at"] = expires_at
+            clean[hash_value] = item
+        if len(clean) > FALLBACK_INVALID_MAX_ENTRIES:
+            ordered = sorted(
+                clean.items(),
+                key=lambda pair: float((pair[1] or {}).get("expires_at") or 0),
+                reverse=True,
+            )[:FALLBACK_INVALID_MAX_ENTRIES]
+            clean = dict(ordered)
+        with _FALLBACK_STORE_LOCK:
+            try:
+                self.save_data("invalid_hashes", clean)
+            except Exception as exc:
+                self._log_debug(f"【{self.plugin_name}】保存失效磁力冷却记录失败：{type(exc).__name__}: {exc}")
+
+    def _remember_hash_for_tid(self, tid: Any, info_hash: Any) -> None:
+        """记录帖子 ID 与 info_hash 的映射，供搜索侧跳过冷却 hash。"""
+        tid_text = str(tid or "").strip()
+        hash_value = self._normalize_hash_value(info_hash)
+        if not tid_text or not hash_value:
+            return
+        mapping = getattr(self, "_hash_by_tid", None)
+        if not isinstance(mapping, dict):
+            mapping = {}
+            self._hash_by_tid = mapping
+        mapping[tid_text] = hash_value
+        while len(mapping) > MAX_URL_CACHE:
+            mapping.pop(next(iter(mapping)))
+
+    def _mark_invalid_hash(self, info_hash: Any, reason: str, *, tids: Optional[List[Any]] = None) -> None:
+        """标记失效 hash 并写入冷却记录，同时清理搜索缓存。"""
+        hash_value = self._normalize_hash_value(info_hash)
+        if not hash_value:
+            return
+        records = self._load_invalid_hashes()
+        record = dict(records.get(hash_value) or {})
+        now = time.time()
+        tid_values = list(record.get("tids") or [])
+        for tid in tids or []:
+            text = str(tid or "").strip()
+            if text and text not in tid_values:
+                tid_values.append(text)
+        for tid, mapped_hash in (getattr(self, "_hash_by_tid", None) or {}).items():
+            if self._normalize_hash_value(mapped_hash) == hash_value and str(tid) not in tid_values:
+                tid_values.append(str(tid))
+        record.update({
+            "created_at": now,
+            "expires_at": now + FALLBACK_INVALID_COOLDOWN_SECONDS,
+            "reason": self._safe_error(reason or "磁力任务下载失效"),
+            "tids": tid_values,
+        })
+        records[hash_value] = record
+        self._save_invalid_hashes(records)
+        with self._cache_lock:
+            self._search_cache.clear()
+
+    def _invalid_hash_entry(self, info_hash: Any) -> Optional[Dict[str, Any]]:
+        hash_value = self._normalize_hash_value(info_hash)
+        if not hash_value:
+            return None
+        return self._load_invalid_hashes().get(hash_value)
+
+    def _is_invalid_hash(self, info_hash: Any) -> bool:
+        return self._invalid_hash_entry(info_hash) is not None
+
+    def _is_invalid_tid(self, tid: Any) -> bool:
+        tid_text = str(tid or "").strip()
+        if not tid_text:
+            return False
+        for record in self._load_invalid_hashes().values():
+            if tid_text in (record.get("tids") or []):
+                return True
+        return False
+
+    def _invalid_hash_reason(self, info_hash: Any) -> str:
+        entry = self._invalid_hash_entry(info_hash)
+        reason = str((entry or {}).get("reason") or "").strip()
+        return self._safe_error(reason or "该磁力下载任务已判定失效并自动清理")
+
+    def _filter_invalid_search_results(self, results: List[TorrentInfo]) -> List[TorrentInfo]:
+        """过滤仍处于失效冷却期的搜索结果（已知 hash 或帖子 ID）。"""
+        filtered: List[TorrentInfo] = []
+        for item in results or []:
+            info_hash = getattr(item, "info_hash", "") or ""
+            tid = getattr(item, "tid", "") or ""
+            if not tid:
+                page_url = str(getattr(item, "page_url", "") or "")
+                match = re.search(r"(?:[?&]|^)tid=(\d+)", page_url)
+                tid = match.group(1) if match else ""
+            if info_hash and self._is_invalid_hash(info_hash):
+                continue
+            if tid and self._is_invalid_tid(tid):
+                continue
+            filtered.append(item)
+        return filtered
+
     def _run_fallback_download(
         self,
         *,
@@ -1722,22 +2180,29 @@ class PthdtvCloud(_PluginBase):
                 return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
             effective_episodes = episodes
             effective_selection = episode_selection
+            is_magnet = self._is_magnet_content(content)
             if not effective_episodes:
-                # 与 Pthdtv 原版保持一致：手动整包下载时从种子文件推导集号，
-                # 让宿主选集逻辑只保留视频文件，把广告图片等非视频附件排除。
-                files = self._content_files(content)
-                derived = self._derive_episodes_from_files(files)
-                if derived:
-                    effective_episodes = derived
+                if is_magnet:
+                    # 教父磁力没有本地 torrent 文件，无法可靠从种子推导集数时按整包/手动交给下载器；
+                    # 保留 custom_words 广告过滤规则和宿主传入选集信息，不因无本地文件误拒绝。
+                    effective_episodes = None
                 else:
-                    video_count = self._count_video_files(files)
-                    if video_count != 1:
-                        detail = "无法从种子文件推导集数，未提交回退下载"
-                        self._record_fallback(title, detail, ok=False)
-                        logger.warning(f"【{self.plugin_name}】{detail}")
-                        return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
-                    effective_episodes = {1}
-                effective_selection = None
+                    # 与 Pthdtv 原版保持一致：手动整包下载时从种子文件推导集号，
+                    # 让宿主选集逻辑只保留视频文件，把广告图片等非视频附件排除。
+                    files = self._content_files(content)
+                    derived = self._derive_episodes_from_files(files)
+                    if derived:
+                        effective_episodes = derived
+                        effective_selection = None
+                    else:
+                        video_count = self._count_video_files(files)
+                        if video_count != 1:
+                            detail = "无法从种子文件推导集数，未提交回退下载"
+                            self._record_fallback(title, detail, ok=False)
+                            logger.warning(f"【{self.plugin_name}】{detail}")
+                            return (None, None, None, prefix + f"{detail}，已阻止回退默认下载器")
+                        effective_episodes = {1}
+                        effective_selection = None
             task_name = self._new_task_dir_name()
             task_dir = self._ensure_fallback_task_dir(task_name)
             call_kwargs: Dict[str, Any] = {
@@ -1780,6 +2245,9 @@ class PthdtvCloud(_PluginBase):
                         "complete_checks": 0,
                         "stall_checks": 0,
                         "last_progress": 0.0,
+                        "last_progress_at": now,
+                        "slow_since": 0.0,
+                        "last_speed": 0.0,
                         "uploaded_files": [],
                     }
                     self._upsert_fallback_task(record)
@@ -1890,6 +2358,116 @@ class PthdtvCloud(_PluginBase):
             self._record_fallback_event(title, "fallback_failed", message)
         logger.warning(f"【{self.plugin_name}】回退任务失败：{title or hash_value[:12]}，{message}")
 
+    @staticmethod
+    def _torrent_speed_bytes(torrent: Any) -> Optional[float]:
+        """读取 qB 任务下载速度（字节/秒），兼容常见字段名；无法取得时返回 None。"""
+        def get_value(name: str) -> Any:
+            if isinstance(torrent, dict):
+                return torrent.get(name)
+            return getattr(torrent, name, None)
+
+        for name in ("dlspeed", "download_speed", "dl_speed", "downloadSpeed", "speed"):
+            value = get_value(name)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _remove_fallback_torrent_safely(self, task: Dict[str, Any], module: Any) -> bool:
+        """调用下载器模块安全删除任务及文件（delete_file=True），失败只记录脱敏日志。"""
+        hash_value = str(task.get("hash") or "")
+        downloader = str(task.get("downloader") or self._fallback_downloader or "")
+        if not hash_value:
+            return False
+        try:
+            result = module.remove_torrents(hash_value, delete_file=True, downloader=downloader)
+            if bool(result):
+                return True
+            try:
+                remaining = module.list_torrents(
+                    hashs=[hash_value], downloader=downloader, include_all_tags=True
+                )
+                if remaining is not None and len(remaining) == 0:
+                    return True
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】删除失效 qB 任务后确认结果失败："
+                    f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+                )
+            logger.warning(f"【{self.plugin_name}】删除失效 qB 任务未受理（返回 {result!r}）")
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】删除失效 qB 任务异常："
+                f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+            )
+        return False
+
+    def _cleanup_invalid_remote_dirs(self, task: Dict[str, Any]) -> None:
+        """清理失效回退任务在云端临时/待整理目录中的对应任务目录。"""
+        task_name = str(task.get("task_name") or "")
+        if not self._is_safe_task_name(task_name):
+            return
+        bases: List[str] = []
+        for base in (
+            str(self._cloud_temp_dir or "").strip(),
+            str(task.get("pending_dir") or self._cloud_pending_dir or "").strip(),
+        ):
+            if base and base.startswith("/") and base not in bases:
+                bases.append(base)
+        if not bases:
+            return
+        client: Optional[OpenListClient] = None
+        try:
+            storage = self._resolve_openlist_storage()
+            client = self._create_openlist_client(storage)
+            for base in bases:
+                if not _path_is_within(posixpath.join(base, task_name), base):
+                    continue
+                self._remove_remote_task_dir(client, base, task_name, strict=False)
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】清理失效任务云端目录失败：{task_name}，"
+                f"{self._safe_error(getattr(exc, 'message', None) or f'{type(exc).__name__}: {exc}')}"
+            )
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def _invalidate_fallback_task(self, task: Dict[str, Any], module: Any, reason: str) -> None:
+        """判定下载失效：清理 qB/本地/云端任务目录、标记失败并写入 hash 冷却。"""
+        hash_value = str(task.get("hash") or "")
+        title = str(task.get("title") or "")
+        message = self._safe_error(reason or "qB 下载任务已失效")
+        downloader = str(task.get("downloader") or self._fallback_downloader or "")
+        self._remove_fallback_torrent_safely(task, module)
+        try:
+            self._remove_local_task_dir(task.get("task_dir"))
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】清理失效任务本地目录失败：{title or hash_value[:12]}，"
+                f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+            )
+        self._cleanup_invalid_remote_dirs(task)
+        days = max(1, int(round(FALLBACK_INVALID_COOLDOWN_SECONDS / 86400.0)))
+        last_error = f"{message}；已清理失效任务并冷却 {days} 天"
+        self._update_fallback_task(hash_value, status="failed", last_error=last_error)
+        self._mark_invalid_hash(hash_value, message, tids=[task.get("tid")] if task.get("tid") else None)
+        if hash_value:
+            self._record_fallback_event(
+                title,
+                "fallback_failed",
+                f"{message}；已移除失效任务并清理本地/云端临时目录，{days} 天内跳过同 hash",
+            )
+        logger.warning(
+            f"【{self.plugin_name}】回退下载任务失效，已清理并冷却：{title or hash_value[:12]}（{downloader or '未知下载器'}），{message}"
+        )
+
     def _advance_fallback_task(self, task: Dict[str, Any], module: Any, torrents: Dict[str, Any]) -> None:
         """根据 qB 任务状态推进单个回退任务。"""
         now = time.time()
@@ -1921,14 +2499,65 @@ class PthdtvCloud(_PluginBase):
                     last_error=f"qB 任务进度异常：{progress:.1f}%（{state}），等待下一次检查",
                 )
                 return
-            if now - float(task.get("created_at") or now) > FALLBACK_TASK_TIMEOUT_SECONDS:
-                self._fail_fallback_task(task, "qB 下载超时（超过 24 小时未完成）")
+            created_at = float(task.get("created_at") or now)
+            if now - created_at > FALLBACK_TASK_TIMEOUT_SECONDS:
+                hours = int(round(FALLBACK_TASK_TIMEOUT_SECONDS / 3600.0))
+                self._invalidate_fallback_task(task, module, f"qB 下载超时（超过 {hours} 小时未完成）")
                 return
+            last_progress = float(task.get("last_progress") or 0)
+            last_progress_at = float(task.get("last_progress_at") or created_at or now)
+            if abs(progress - last_progress) > 0.01:
+                last_progress_at = now
+            no_progress_seconds = max(0.0, now - last_progress_at)
+            if no_progress_seconds >= FALLBACK_NO_PROGRESS_SECONDS:
+                hours = int(round(FALLBACK_NO_PROGRESS_SECONDS / 3600.0))
+                self._invalidate_fallback_task(
+                    task,
+                    module,
+                    f"qB 下载长时间无进度（超过 {hours} 小时，当前进度 {progress:.1f}%）",
+                )
+                return
+            speed = self._torrent_speed_bytes(torrent)
+            if speed is None:
+                total_size = 0
+                for attr in ("size", "total_size", "totalSize"):
+                    value = getattr(torrent, attr, None)
+                    if value is not None:
+                        try:
+                            total_size = int(float(value))
+                        except (TypeError, ValueError):
+                            total_size = 0
+                        break
+                elapsed = max(0.0, now - last_progress_at)
+                delta_progress = max(0.0, progress - last_progress)
+                if total_size > 0 and elapsed > 0 and delta_progress > 0:
+                    speed = total_size * (delta_progress / 100.0) / elapsed
+            slow_since = float(task.get("slow_since") or 0)
+            if speed is not None:
+                if speed < FALLBACK_SLOW_SPEED_BYTES_PER_SEC:
+                    if slow_since <= 0:
+                        slow_since = created_at or now
+                    if now - slow_since >= FALLBACK_SLOW_DURATION_SECONDS:
+                        hours = int(round(FALLBACK_SLOW_DURATION_SECONDS / 3600.0))
+                        min_kb = FALLBACK_SLOW_SPEED_BYTES_PER_SEC / 1024.0
+                        self._invalidate_fallback_task(
+                            task,
+                            module,
+                            f"qB 下载速度持续低于 {min_kb:.0f} KB/s 超过 {hours} 小时"
+                            f"（当前 {speed / 1024.0:.1f} KB/s，进度 {progress:.1f}%）",
+                        )
+                        return
+                else:
+                    slow_since = 0.0
+            speed_text = f"，速度 {speed / 1024.0:.1f} KB/s" if speed is not None else ""
             self._update_fallback_task(
                 hash_value,
                 stall_checks=0,
                 last_progress=progress,
-                last_error=f"qB 下载中（进度 {progress:.1f}%），等待完成",
+                last_progress_at=last_progress_at,
+                slow_since=slow_since,
+                last_speed=float(speed or 0.0),
+                last_error=f"qB 下载中（进度 {progress:.1f}%{speed_text}），等待完成",
             )
             return
         scan = self._scan_qb_task_files(task)
@@ -2296,7 +2925,7 @@ class PthdtvCloud(_PluginBase):
     def _is_own_download(self, cookie: Optional[str], content: Any) -> bool:
         """只认本插件搜索结果产生的下载，PT 或其它站点资源不接管。"""
         if cookie:
-            if cookie in self._owned_cookies:
+            if FATHER_COOKIE_MARKER in str(cookie) or cookie in self._owned_cookies:
                 return True
             # 与 Pthdtv 原版保持一致：宿主传入的 Cookie 经过规范化后可能不完全一致，
             # 带站点专属 Cookie 前缀的下载仍视为本插件资源。
@@ -3506,7 +4135,23 @@ class PthdtvCloud(_PluginBase):
     # ------------------------------------------------------------------
     # 离线 URL 解析：签名取种地址优先，magnet 降级
     # ------------------------------------------------------------------
+    def _is_magnet_content(self, content: Any) -> bool:
+        return isinstance(content, str) and content.strip().lower().startswith("magnet:?")
+
     def _parse_content_meta(self, content: Any) -> Optional[TorrentMeta]:
+        if self._is_magnet_content(content):
+            parsed = _parse_magnet_uri(content)
+            if parsed is None:
+                return None
+            info_hash, dn, trackers = parsed
+            return TorrentMeta(
+                name=dn,
+                info_hash=info_hash,
+                total_size=0,
+                files=[dn] if dn else [],
+                announce=trackers,
+                private=False,
+            )
         data = self._content_bytes(content)
         if not data:
             return None
@@ -3534,7 +4179,10 @@ class PthdtvCloud(_PluginBase):
         return None
 
     def _content_info_hash(self, content: Any) -> str:
-        """解析下载内容对应的种子 info_hash。"""
+        """解析下载内容对应的种子 info_hash（支持种子字节/路径与 hex/base32 magnet）。"""
+        if self._is_magnet_content(content):
+            parsed = _parse_magnet_uri(content)
+            return parsed[0] if parsed else ""
         data = self._content_bytes(content)
         if not data:
             return ""
@@ -3544,7 +4192,10 @@ class PthdtvCloud(_PluginBase):
             return ""
 
     def _content_files(self, content: Any) -> List[str]:
-        """解析下载内容里的文件路径列表。"""
+        """解析下载内容里的文件路径列表（magnet 仅能使用 dn 标题）。"""
+        if self._is_magnet_content(content):
+            parsed = _parse_magnet_uri(content)
+            return [parsed[1]] if parsed and parsed[1] else []
         data = self._content_bytes(content)
         if not data:
             return []
@@ -3629,9 +4280,23 @@ class PthdtvCloud(_PluginBase):
         return True
 
     def _magnet_from_content(self, content: Any, meta: Optional[TorrentMeta]) -> str:
-        """从 content 解析 info_hash 与 trackers 组装 magnet。"""
-        if isinstance(content, str) and content.strip().lower().startswith("magnet:?"):
-            return content.strip()
+        """从 content 解析 info_hash 与 trackers 组装规范化 magnet（magnet 输入支持 hex/base32）。"""
+        if self._is_magnet_content(content):
+            parsed = _parse_magnet_uri(content)
+            if not parsed or not parsed[0]:
+                return str(content).strip()
+            info_hash, dn, trackers = parsed
+            if meta is None:
+                meta = self._parse_content_meta(content)
+            parts = [f"xt=urn:btih:{info_hash}"]
+            name = (meta.name if meta else "") or dn
+            if name:
+                parts.append(f"dn={quote(name)}")
+            announce = list((meta.announce if meta else []) or trackers)
+            for tracker in announce:
+                if tracker:
+                    parts.append(f"tr={quote(str(tracker), safe='')}")
+            return "magnet:?" + "&".join(parts)
         if meta is None:
             meta = self._parse_content_meta(content)
         if not meta or not meta.info_hash:
@@ -3701,6 +4366,28 @@ class PthdtvCloud(_PluginBase):
                     logger.warning(f"【{self.plugin_name}】连接测试失败：{message}")
                     return schemas.Response(success=False, message=message)
                 fallback_message = f"、回退下载器 {self._fallback_downloader} 可用、qB 下载目录 {self._qb_download_dir} 可读写"
+            jiaofu_message = ""
+            if self._jiaofu_enabled:
+                jiaofu_error = self._validate_jiaofu_config()
+                if jiaofu_error:
+                    logger.warning(f"【{self.plugin_name}】连接测试失败：{jiaofu_error}")
+                    return schemas.Response(success=False, message=f"配置校验失败：{jiaofu_error}")
+                try:
+                    jiaofu_client = self._get_jiaofu_client()
+                    jiaofu_result = jiaofu_client.test_connection()
+                except FatherSiteError as exc:
+                    jiaofu_result = {"ok": False, "message": self._safe_error(exc.message)}
+                except Exception as exc:
+                    jiaofu_result = {
+                        "ok": False,
+                        "message": self._safe_error(f"{type(exc).__name__}: {exc}"),
+                    }
+                if not isinstance(jiaofu_result, dict) or not jiaofu_result.get("ok"):
+                    jiaofu_fail = str((jiaofu_result or {}).get("message") or "教父磁力站连接测试失败")
+                    jiaofu_fail = self._safe_error(jiaofu_fail)
+                    logger.warning(f"【{self.plugin_name}】连接测试失败：教父磁力站：{jiaofu_fail}")
+                    return schemas.Response(success=False, message=f"教父磁力站连接失败：{jiaofu_fail}")
+                jiaofu_message = "、教父磁力站可用"
             smartstrm_message = ""
             smartstrm_error = self._validate_smartstrm_config()
             if smartstrm_error:
@@ -3716,7 +4403,7 @@ class PthdtvCloud(_PluginBase):
             self._log_info("高清剧集网（云盘版）连接测试成功", level="standard")
             return schemas.Response(
                 success=True,
-                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}{smartstrm_message}",
+                message=f"连接测试成功：存储实例为 alist、离线工具 {self._offline_tool} 可用、云盘路径合法{fallback_message}{jiaofu_message}{smartstrm_message}",
             )
         except OpenListError as exc:
             message = self._safe_error(exc.message)
@@ -4201,6 +4888,7 @@ class PthdtvCloud(_PluginBase):
             meta = parse_torrent_bytes(data)
             if meta.info_hash:
                 self._remember(self._owned_hashes, meta.info_hash)
+                self._remember_hash_for_tid(tid, meta.info_hash)
                 signed_url = self._signed_url_for_tid(tid) or self._make_torrent_url(tid, self._torrent_url_base())
                 if signed_url:
                     self._cache_signed_url(tid=str(tid), info_hash=meta.info_hash, url=signed_url)
@@ -4213,9 +4901,39 @@ class PthdtvCloud(_PluginBase):
         )
 
     def _safe_error(self, message: Any) -> str:
-        """从错误信息中抹掉站点账号密码、云盘凭据与敏感 URL。"""
+        """从错误信息中抹掉站点/教父账号密码、Cookie、云盘凭据与敏感 URL。"""
         text = str(message or "")
-        secrets = [item for item in (self._password, self._username) if item]
+        secrets = [
+            str(item)
+            for item in (
+                getattr(self, "_password", ""),
+                getattr(self, "_username", ""),
+                getattr(self, "_jiaofu_password", ""),
+                getattr(self, "_jiaofu_username", ""),
+            )
+            if item
+        ]
+        try:
+            client = getattr(self, "_jiaofu_client", None)
+            for value in (getattr(client, "cookies", {}) or {}).values():
+                if value:
+                    secrets.append(str(value))
+        except Exception:
+            pass
+        try:
+            saved_cookies = self.get_data("jiaofu_cookies")
+            if isinstance(saved_cookies, dict):
+                for value in saved_cookies.values():
+                    if value:
+                        secrets.append(str(value))
+        except Exception:
+            pass
+        # 教父站点 cookie 字段名也做额外兜底，避免未在内存中的旧值泄露
+        text = re.sub(
+            r"(?i)\b(app_auth|browser_verified|browser_pow|PHPSESSID|cookie)\s*[:=]\s*[^\s,;]+",
+            r"\1=***",
+            text,
+        )
         return redact_text(text, secrets)
 
     def _log_info(self, message: str, *, level: str = "simple") -> None:
@@ -4340,6 +5058,185 @@ class PthdtvCloud(_PluginBase):
             score += 200
         return score
 
+    def _search_jiaofu(self, keyword: str, mtype: Any, page_num: int) -> List[TorrentInfo]:
+        """按显式映射查询教父磁力站并生成规范化候选；失败只记脱敏警告不抛出。"""
+        if page_num != 0 or not getattr(self, "_jiaofu_enabled", False):
+            return []
+        config_error = self._validate_jiaofu_config()
+        if config_error:
+            logger.warning(f"【{self.plugin_name}】教父磁力站配置不完整，跳过本次搜索：{self._safe_error(config_error)}")
+            return []
+        try:
+            client = self._get_jiaofu_client()
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】教父磁力站客户端创建失败："
+                f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+            )
+            return []
+        try:
+            media_items = client.search(keyword)
+        except FatherSiteError as exc:
+            logger.warning(f"【{self.plugin_name}】教父磁力站搜索失败：{self._safe_error(exc.message)}")
+            return []
+        except Exception as exc:
+            logger.warning(
+                f"【{self.plugin_name}】教父磁力站搜索异常："
+                f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+            )
+            return []
+        if not isinstance(media_items, list) or not media_items:
+            return []
+        requested_type = _media_type_value(mtype)
+        keyword_norm = normalize_search_text(keyword)
+        results: List[TorrentInfo] = []
+        seen_hashes: set[str] = set()
+        seen_media: set[Tuple[str, str]] = set()
+        host = str(getattr(client, "host", "") or getattr(self, "_jiaofu_host", "") or DEFAULT_JIAOFU_HOST).strip()
+        site_ua = str(getattr(client, "user_agent", "") or FATHER_USER_AGENT)
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            dir_value = str(item.get("dir") or "").strip().lower()
+            media_id = str(item.get("id") or "").strip()
+            if not dir_value or not media_id or dir_value not in ("tv", "ac", "mv"):
+                continue
+            media_key = (dir_value, media_id)
+            if media_key in seen_media:
+                continue
+            seen_media.add(media_key)
+            if requested_type == MediaType.MOVIE.value and dir_value != "mv":
+                continue
+            if requested_type == MediaType.TV.value and dir_value == "mv":
+                continue
+            explicit = lookup_father_mapping(dir_value, media_id)
+            if explicit is not None and explicit.needs_review:
+                self._log_debug(
+                    f"【{self.plugin_name}】跳过教父待确认映射 {dir_value}/{media_id}："
+                    f"{explicit.review_reason or 'needs_review'}"
+                )
+                continue
+            if explicit is not None and not matches_requested_media_type(explicit, mtype):
+                continue
+            if explicit is None and keyword_norm:
+                haystacks = [
+                    item.get("title"),
+                    item.get("name"),
+                    item.get("ename"),
+                    item.get("info"),
+                ]
+                related = any(
+                    keyword_norm in normalize_search_text(value)
+                    for value in haystacks
+                    if value
+                )
+                if not related:
+                    self._log_debug(
+                        f"【{self.plugin_name}】跳过教父无关 media {dir_value}/{media_id}："
+                        f"标题/别名未命中搜索关键词 {keyword}"
+                    )
+                    continue
+            detail: Optional[dict] = None
+            detail_fn = getattr(client, "detail", None)
+            if callable(detail_fn):
+                try:
+                    detail = detail_fn(dir_value, media_id)
+                except FatherSiteError as exc:
+                    self._log_debug(
+                        f"【{self.plugin_name}】读取教父详情 {dir_value}/{media_id} 失败："
+                        f"{self._safe_error(exc.message)}"
+                    )
+                except Exception as exc:
+                    self._log_debug(
+                        f"【{self.plugin_name}】读取教父详情 {dir_value}/{media_id} 异常："
+                        f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+                    )
+            mapping, reason = resolve_father_mapping(
+                dir_value, media_id, detail=detail, search_item=item
+            )
+            if mapping is None:
+                self._log_debug(f"【{self.plugin_name}】跳过教父 media {dir_value}/{media_id}：{reason}")
+                continue
+            if not matches_requested_media_type(mapping, mtype):
+                continue
+            downlist_fn = getattr(client, "downlist", None)
+            if not callable(downlist_fn):
+                continue
+            try:
+                magnets = downlist_fn(dir_value, media_id)
+            except FatherSiteError as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】读取教父磁力列表 {dir_value}/{media_id} 失败："
+                    f"{self._safe_error(exc.message)}"
+                )
+                continue
+            except Exception as exc:
+                logger.warning(
+                    f"【{self.plugin_name}】读取教父磁力列表 {dir_value}/{media_id} 异常："
+                    f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+                )
+                continue
+            if not isinstance(magnets, list):
+                continue
+            for entry in magnets:
+                if not isinstance(entry, dict):
+                    continue
+                info_hash = str(entry.get("info_hash") or "").strip().lower()
+                if not info_hash or info_hash in seen_hashes:
+                    continue
+                if self._is_invalid_hash(info_hash):
+                    self._log_debug(f"【{self.plugin_name}】跳过冷却期教父磁力：{info_hash[:12]}")
+                    continue
+                candidate, reject_reason = evaluate_father_magnet(
+                    mapping, entry, detail=detail, search_item=item
+                )
+                if candidate is None:
+                    self._log_debug(
+                        f"【{self.plugin_name}】跳过教父磁力 {dir_value}/{media_id} {info_hash[:12]}："
+                        f"{self._safe_error(reject_reason)}"
+                    )
+                    continue
+                title = str(candidate.get("title") or "").strip()
+                description = str(candidate.get("description") or "").strip()
+                size = float(candidate.get("size") or 0)
+                bitrate_label = _episode_bitrate_label(title, description, size)
+                labels: List[str] = []
+                for label in [FATHER_LABEL, self.plugin_name, *(candidate.get("quality_labels") or []), bitrate_label]:
+                    text = str(label or "").strip()
+                    if text and text not in labels:
+                        labels.append(text)
+                try:
+                    seeders = int(entry.get("seeders") or 0)
+                except (TypeError, ValueError):
+                    seeders = 0
+                torrent = TorrentInfo(
+                    site=None,
+                    site_name=FATHER_SITE_NAME,
+                    site_cookie=FATHER_COOKIE_MARKER,
+                    site_ua=site_ua,
+                    site_proxy=False,
+                    site_order=self._site_order,
+                    title=title,
+                    description=description,
+                    enclosure=str(candidate.get("magnet") or ""),
+                    page_url=f"https://{host}/{dir_value}/{media_id}",
+                    size=size,
+                    seeders=max(0, seeders),
+                    peers=0,
+                    grabs=0,
+                    pubdate=_normalize_pubdate(entry.get("time") or item.get("date") or ""),
+                    pri_order=self._resource_priority,
+                    category=str(candidate.get("category") or ""),
+                    labels=labels,
+                )
+                torrent.info_hash = info_hash
+                torrent.tid = f"jiaofu:{dir_value}:{media_id}"
+                self._remember(self._owned_hashes, info_hash)
+                self._remember(self._owned_cookies, FATHER_COOKIE_MARKER)
+                results.append(torrent)
+                seen_hashes.add(info_hash)
+        return results
+
     def _do_search(self, keyword: str, mtype: Any, page_num: int) -> List[TorrentInfo]:
         """优先按帖子标题识别；标题信息不足时再进入帖子页/种子补充识别。"""
         client = self._get_client()
@@ -4357,6 +5254,9 @@ class PthdtvCloud(_PluginBase):
             tid = post.get("tid")
             if not tid:
                 continue
+            if self._is_invalid_tid(tid):
+                self._log_debug(f"【{self.plugin_name}】跳过冷却期失效磁力帖子：{tid}")
+                continue
             post_title = str(post.get("title") or "").strip()
             attachment_name = ""
             description = None
@@ -4364,6 +5264,8 @@ class PthdtvCloud(_PluginBase):
             title = post_title
             size = _parse_size_text(post_title)
             quality_ok = self._title_has_quality(post_title)
+            info_hash = ""
+            mediainfo_bps: Optional[int] = None
             need_thread = (not lazy_mode) or (not quality_ok) or size <= 0
             if need_thread:
                 fallback_count += 1
@@ -4375,6 +5277,9 @@ class PthdtvCloud(_PluginBase):
                 thread_title = str(thread.get("title") or "").strip()
                 if thread_title and (not title or len(thread_title) > len(title) or not quality_ok):
                     title = thread_title
+                mediainfo_info = parse_mediainfo_bitrate(thread.get("content_text") or "")
+                if mediainfo_info.get("bitrate_bps"):
+                    mediainfo_bps = int(mediainfo_info["bitrate_bps"])
                 attachments = thread.get("attachments") or []
                 if not attachments or not isinstance(attachments[0], dict):
                     continue
@@ -4405,11 +5310,19 @@ class PthdtvCloud(_PluginBase):
                         if len(meta.files) > 1:
                             parts.append(f"共 {len(meta.files)} 个文件")
                         if meta.info_hash:
+                            info_hash = meta.info_hash
                             self._remember(self._owned_hashes, meta.info_hash)
+                            self._remember_hash_for_tid(tid, meta.info_hash)
                         if parts:
                             description = " · ".join(parts)
                     except (BtSiteError, BencodeError) as exc:
                         self._log_debug(f"【{self.plugin_name}】补充解析种子 {tid} 失败：{self._safe_error(exc)}")
+            if not info_hash:
+                info_hash = str((getattr(self, "_hash_by_tid", None) or {}).get(str(tid), "") or "")
+            if info_hash and self._is_invalid_hash(info_hash):
+                self._log_debug(f"【{self.plugin_name}】跳过冷却期失效磁力 hash：{info_hash[:12]}")
+                continue
+            title = _normalize_search_title(title)
             if not enclosure:
                 if not lazy_mode:
                     continue
@@ -4418,7 +5331,11 @@ class PthdtvCloud(_PluginBase):
             if not enclosure or not title or enclosure in seen_enclosures:
                 continue
             self._remember(self._owned_cookies, cookie)
-            bitrate_label = _episode_bitrate_label(title, description or "", size)
+            bitrate_label = (
+                _bitrate_label_from_bps(mediainfo_bps)
+                if mediainfo_bps
+                else _episode_bitrate_label(title, description or "", size)
+            )
             torrent = TorrentInfo(
                 site=None,
                 site_name=SITE_NAME,
@@ -4439,8 +5356,19 @@ class PthdtvCloud(_PluginBase):
                 category=_infer_category(mtype, title),
                 labels=[self.plugin_name, *([bitrate_label] if bitrate_label else [])],
             )
+            torrent.info_hash = info_hash
+            torrent.tid = str(tid)
             seen_enclosures.add(enclosure)
             torrents.append(torrent)
+        try:
+            father_torrents = self._search_jiaofu(keyword, mtype, page_num)
+            if father_torrents:
+                torrents.extend(father_torrents)
+        except Exception as exc:  # 教父失败绝不影响高清剧集网结果
+            logger.warning(
+                f"【{self.plugin_name}】教父磁力站搜索合并异常（已忽略）："
+                f"{self._safe_error(f'{type(exc).__name__}: {exc}')}"
+            )
         self._last_error = ""
         self._last_search_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         torrents.sort(

@@ -7,7 +7,7 @@
 | 插件 ID | 名称 | 说明 |
 | --- | --- | --- |
 | `Pthdtv` | 高清剧集网 | 接入高清剧集网（pthdtv）作为搜索来源，支持优先从该站下载，未命中时回退其它站点。 |
-| `PthdtvCloud` | 高清剧集网（云盘版） | 高清剧集网搜索来源 + OpenList 离线下载（默认 GuangYaPan）到云盘并移动到待整理目录，失败/超时可回退本地下载器；仅处理本站资源，不接管 PT 资源。 |
+| `PthdtvCloud` | 高清剧集网（云盘版） | 高清剧集网搜索来源（可选接入教父磁力站）+ OpenList 离线下载（默认 GuangYaPan）到云盘并移动到待整理目录，失败/超时可回退本地下载器；仅处理本站及已接入教父资源，不接管 PT 资源。 |
 
 ## 目录结构
 
@@ -24,12 +24,17 @@
 │       ├── __init__.py
 │       ├── bt_site.py
 │       ├── bt_torrent.py
+│       ├── father_site.py    # 教父磁力站纯 Python 客户端（PoW 登录/Cookie 持久化）
+│       ├── father_mapping.py # 教父 media 显式映射表（129 个已验证目标）
+│       ├── father_matcher.py # 教父标题规范化与保守匹配/过滤
 │       ├── openlist.py       # OpenList v4.2.10 API 客户端与脱敏
 │       └── README.md
 ├── icons/                    # 插件图标（可选）
 └── tests/v3/
     ├── pthdtv/test_plugin.py
-    └── pthdtvcloud/test_plugin.py
+    └── pthdtvcloud/
+        ├── test_plugin.py
+        └── test_father_site.py
 ```
 
 ## 使用方式
@@ -47,4 +52,5 @@
 
 - 启用前请先在 MoviePilot 中配置一个 `type=alist` 的 OpenList 存储实例，并确保 OpenList 为 v4.2.10+、已配置光鸭驱动与 `GuangYaPan` 离线下载工具。
 - 需分别配置 OpenList 的「云添加临时目录」与「待整理目录」：临时目录不要让 MoviePilot 监控，待整理目录交给 MoviePilot 目录监控；两者不能相同或互相嵌套。
+- 可选启用教父磁力站：填写域名与账号密码后，首次搜索会同时合并教父规范化结果；仅使用显式 media 映射与保守回退，强制过滤多季包/合集/续集/特殊版本/越界集号；教父失败不影响高清剧集网结果。
 - 原版 `Pthdtv` 与云盘版 `PthdtvCloud` 功能重叠，建议二选一启用。原版保持不变。
